@@ -4278,7 +4278,7 @@ void EpubReaderActivity::onFrontlightPanelClosed() {
 
 bool EpubReaderActivity::handleFrontlightPanelResult(const FrontlightPanelResult& result) {
   if (!epub || result.action == FrontlightPanelAction::None) return false;
-  if (result.action != FrontlightPanelAction::SyncProgress &&
+  if (result.action != FrontlightPanelAction::SyncProgress && result.action != FrontlightPanelAction::SyncGrimmory &&
       result.action != FrontlightPanelAction::NearbyPositionSync &&
       result.action != FrontlightPanelAction::SendNearbyBook) {
     return false;
@@ -4295,6 +4295,11 @@ bool EpubReaderActivity::handleFrontlightPanelResult(const FrontlightPanelResult
     resume.preserveReaderOrientation = true;
     // Use the reader's save-and-handoff path; a direct network restart skips onExit().
     onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction::SYNC, false, &resume);
+    return true;
+  }
+  if (result.action == FrontlightPanelAction::SyncGrimmory) {
+    // Same save-and-handoff path as the reader menu's "Sync to Grimmory".
+    executeReaderQuickAction(CrossPointSettings::LONG_MENU_SYNC_GRIMMORY);
     return true;
   }
   if (result.action == FrontlightPanelAction::NearbyPositionSync) {

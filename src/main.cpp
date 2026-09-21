@@ -516,7 +516,7 @@ bool startGlobalSyncProgress(const bool networkBootReady, const uint8_t readerOr
 // never true here; that case is handled entirely inside
 // EpubReaderActivity::executeReaderQuickAction instead, which passes payload
 // 1 to sync just the open book.
-bool startGlobalGrimmorySync(const bool networkBootReady = false) {
+bool startGlobalGrimmorySync(const bool networkBootReady) {
   if (activityManager.hasActivityNamed(GrimmorySyncActivity::NAME)) {
     LOG_DBG("MAIN", "Ignoring Grimmory sync shortcut while sync is already active");
     return true;

@@ -1020,7 +1020,7 @@ void HomeActivity::onFrontlightPanelClosed() {
 
 bool HomeActivity::handleFrontlightPanelResult(const FrontlightPanelResult& result) {
   if (result.bookPath.empty() || result.action == FrontlightPanelAction::None) return false;
-  if (result.action != FrontlightPanelAction::SyncProgress &&
+  if (result.action != FrontlightPanelAction::SyncProgress && result.action != FrontlightPanelAction::SyncGrimmory &&
       result.action != FrontlightPanelAction::NearbyPositionSync &&
       result.action != FrontlightPanelAction::SendNearbyBook) {
     return false;
@@ -1036,6 +1036,7 @@ bool HomeActivity::handleFrontlightPanelResult(const FrontlightPanelResult& resu
     if (KOREADER_STORE.hasCredentials()) APP_STATE.setPendingOverlayResume(resume);
     return startGlobalSyncProgress();
   }
+  if (result.action == FrontlightPanelAction::SyncGrimmory) return startGlobalGrimmorySync();
   if (result.action == FrontlightPanelAction::NearbyPositionSync) {
     activityManager.goToReaderAndRunMenuAction(result.bookPath,
                                                static_cast<uint8_t>(EpubReaderMenuAction::NEARBY_POSITION_SYNC));

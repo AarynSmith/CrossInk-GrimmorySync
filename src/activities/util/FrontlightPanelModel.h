@@ -9,6 +9,7 @@ class Activity;
 enum class FrontlightPanelAction : uint8_t {
   None = 0,
   SyncProgress,
+  SyncGrimmory,
   NearbyPositionSync,
   SendNearbyBook,
 };

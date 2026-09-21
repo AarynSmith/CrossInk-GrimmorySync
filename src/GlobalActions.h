@@ -63,3 +63,4 @@ bool handleGlobalPowerButtonAction(CrossPointSettings::SHORT_PWRBTN action,
 bool dispatchShortcutAction(CrossPointSettings::SHORT_PWRBTN action);
 bool startGlobalSyncProgress(bool networkBootReady = false,
                              uint8_t readerOrientation = CrossPointSettings::ORIENTATION_COUNT);
+bool startGlobalGrimmorySync(bool networkBootReady = false);
