@@ -11,7 +11,9 @@
 #include "CrossInkHalFrontlight.h"
 #include "CrossPointSettings.h"
 #include "EpubReaderClippingListActivity.h"
+#include "EpubReaderPercentSelectionActivity.h"
 #include "MappedInputManager.h"
+#include "Memory.h"
 #include "ReaderUtils.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/TouchRegistry.h"
@@ -74,31 +76,15 @@ struct ReaderLayoutSettingsSnapshot {
   uint8_t embeddedStyle;
   uint8_t hyphenationEnabled;
   uint8_t textAntiAliasing;
-  uint8_t readerDarkMode;
   uint8_t imageRendering;
   uint8_t extraParagraphSpacing;
   uint8_t forceParagraphIndents;
-  uint8_t bionicReadingEnabled;
+  uint8_t focusReadingEnabled;
   uint8_t guideReadingEnabled;
   uint8_t epubRenderMode;
   // Indexing method is a build policy, not a layout input. A mode-only change
   // keeps the live section/parser and takes effect when the next chapter opens.
   char sdFontFamilyName[sizeof(SETTINGS.sdFontFamilyName)] = {};
-
-  bool operator==(const ReaderLayoutSettingsSnapshot& other) const {
-    return fontFamily == other.fontFamily && readerFontPointSize == other.readerFontPointSize &&
-           lineHeightPercent == other.lineHeightPercent && wordSpacing == other.wordSpacing &&
-           orientation == other.orientation && screenMarginVertical == other.screenMarginVertical &&
-           screenMarginHorizontal == other.screenMarginHorizontal &&
-           publisherPageNumbers == other.publisherPageNumbers && paragraphAlignment == other.paragraphAlignment &&
-           embeddedStyle == other.embeddedStyle && hyphenationEnabled == other.hyphenationEnabled &&
-           textAntiAliasing == other.textAntiAliasing && readerDarkMode == other.readerDarkMode &&
-           imageRendering == other.imageRendering && extraParagraphSpacing == other.extraParagraphSpacing &&
-           forceParagraphIndents == other.forceParagraphIndents && bionicReadingEnabled == other.bionicReadingEnabled &&
-           guideReadingEnabled == other.guideReadingEnabled && epubRenderMode == other.epubRenderMode &&
-           std::strncmp(sdFontFamilyName, other.sdFontFamilyName, sizeof(sdFontFamilyName)) == 0;
-  }
-  bool operator!=(const ReaderLayoutSettingsSnapshot& other) const { return !(*this == other); }
 };
 
 ReaderLayoutSettingsSnapshot captureReaderLayoutSettings() {
@@ -115,11 +101,10 @@ ReaderLayoutSettingsSnapshot captureReaderLayoutSettings() {
       SETTINGS.embeddedStyle,
       SETTINGS.hyphenationEnabled,
       SETTINGS.textAntiAliasing,
-      SETTINGS.readerDarkMode,
       SETTINGS.imageRendering,
       SETTINGS.extraParagraphSpacing,
       SETTINGS.forceParagraphIndents,
-      SETTINGS.bionicReadingEnabled,
+      SETTINGS.focusReadingEnabled,
       SETTINGS.guideReadingEnabled,
       SETTINGS.epubRenderMode,
   };
@@ -128,8 +113,32 @@ ReaderLayoutSettingsSnapshot captureReaderLayoutSettings() {
   return snapshot;
 }
 
-bool haveReaderLayoutSettingsChanged(const ReaderLayoutSettingsSnapshot& before) {
-  return before != captureReaderLayoutSettings();
+ReaderSettingsChangeMask classifyReaderSettingsChange(const ReaderLayoutSettingsSnapshot& before,
+                                                      const ReaderLayoutSettingsSnapshot& after) {
+  ReaderSettingsChangeMask changeMask = ReaderSettingsChangeMask::None;
+
+  if (before.textAntiAliasing != after.textAntiAliasing) {
+    changeMask = changeMask | ReaderSettingsChangeMask::NonLayout;
+  }
+  if (before.orientation != after.orientation) {
+    changeMask = changeMask | ReaderSettingsChangeMask::Orientation;
+  }
+  if (before.fontFamily != after.fontFamily || before.readerFontPointSize != after.readerFontPointSize ||
+      before.lineHeightPercent != after.lineHeightPercent || before.wordSpacing != after.wordSpacing ||
+      before.screenMarginVertical != after.screenMarginVertical ||
+      before.screenMarginHorizontal != after.screenMarginHorizontal ||
+      before.publisherPageNumbers != after.publisherPageNumbers ||
+      before.paragraphAlignment != after.paragraphAlignment || before.embeddedStyle != after.embeddedStyle ||
+      before.hyphenationEnabled != after.hyphenationEnabled ||
+      before.extraParagraphSpacing != after.extraParagraphSpacing ||
+      before.forceParagraphIndents != after.forceParagraphIndents ||
+      before.focusReadingEnabled != after.focusReadingEnabled ||
+      before.guideReadingEnabled != after.guideReadingEnabled || before.imageRendering != after.imageRendering ||
+      before.epubRenderMode != after.epubRenderMode ||
+      std::strncmp(before.sdFontFamilyName, after.sdFontFamilyName, sizeof(before.sdFontFamilyName)) != 0) {
+    changeMask = changeMask | ReaderSettingsChangeMask::Relayout;
+  }
+  return changeMask;
 }
 
 void drawBookmarkTabIcon(const GfxRenderer& renderer, int x, int y, const bool foregroundBlack = true) {
@@ -184,14 +193,14 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(
     const bool showReadingPaceReset, ReaderOptionsActivity::SaveSettingsCallback saveReaderSettingsCallback,
     void* saveReaderSettingsContext, ReaderOptionsActivity::SaveGlobalSettingsCallback saveGlobalSettingsCallback,
     void* saveGlobalSettingsContext, ReaderOptionsActivity::GlobalSettingsEditCallback beginGlobalSettingsEditCallback,
-    void* beginGlobalSettingsEditContext, const bool stablePageNumbersAvailable,
+    void* beginGlobalSettingsEditContext, const uint32_t stableCurrentPage, const uint32_t stablePageCount,
     ReaderOptionsActivity::GlobalSettingsEditCallback endGlobalSettingsEditCallback, void* endGlobalSettingsEditContext,
     const char* dictionaryFontFamilyName, const uint8_t dictionaryFontPointSize, const bool hasDictionaryFontOverride,
     ReaderOptionsActivity::DictionaryFontChangedCallback dictionaryFontChangedCallback,
     void* dictionaryFontChangedContext)
     : Activity("EpubReaderMenu", renderer, mappedInput),
       menuItems(buildMenuItems(hasFootnotes, hasBookmarks, hasClippings, isCurrentPageBookmarked, isBookCompleted,
-                               showReadingPaceReset, hasDictionary)),
+                               showReadingPaceReset, hasDictionary, stablePageCount > 0)),
       title(title),
       pendingOrientation(currentOrientation),
       currentPage(currentPage),
@@ -205,7 +214,8 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(
       saveGlobalSettingsContext(saveGlobalSettingsContext),
       beginGlobalSettingsEditCallback(beginGlobalSettingsEditCallback),
       beginGlobalSettingsEditContext(beginGlobalSettingsEditContext),
-      stablePageNumbersAvailable(stablePageNumbersAvailable),
+      stableCurrentPage(stableCurrentPage),
+      stablePageCount(stablePageCount),
       endGlobalSettingsEditCallback(endGlobalSettingsEditCallback),
       endGlobalSettingsEditContext(endGlobalSettingsEditContext),
       dictionaryFontPointSize(dictionaryFontPointSize),
@@ -221,7 +231,7 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(
 
 EpubReaderMenuActivity::TabMenuItems EpubReaderMenuActivity::buildMenuItems(
     bool hasFootnotes, bool hasBookmarks, bool hasClippings, bool isCurrentPageBookmarked, bool isBookCompleted,
-    bool showReadingPaceReset, bool hasDictionary) {
+    bool showReadingPaceReset, bool hasDictionary, bool hasStablePageNumbers) {
   TabMenuItems items;
   auto& mainItems = items[MAIN_TAB_INDEX];
   auto& bookmarkItems = items[BOOKMARKS_TAB_INDEX];
@@ -240,6 +250,9 @@ EpubReaderMenuActivity::TabMenuItems EpubReaderMenuActivity::buildMenuItems(
   }
   mainItems.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
   mainItems.push_back({MenuAction::GO_TO_PERCENT, StrId::STR_GO_TO_PERCENT});
+  if (hasStablePageNumbers) {
+    mainItems.push_back({MenuAction::GO_TO_STABLE_PAGE, StrId::STR_GO_TO_STABLE_PAGE});
+  }
   mainItems.push_back({MenuAction::AUTO_PAGE_TURN, StrId::STR_AUTO_TURN_INTERVAL_SECONDS});
   mainItems.push_back({MenuAction::READING_STATS, StrId::STR_READING_STATS});
   mainItems.push_back({MenuAction::READER_OPTIONS, StrId::STR_READER_OPTIONS});
@@ -319,9 +332,15 @@ void EpubReaderMenuActivity::moveActiveTab(const bool forward) {
 void EpubReaderMenuActivity::finishCancelled() {
   ActivityResult result;
   result.isCancelled = true;
-  result.data = MenuResult{-1, pendingOrientation, settingsChanged};
+  result.data = makeMenuResult(-1);
   setResult(std::move(result));
   finish();
+}
+
+MenuResult EpubReaderMenuActivity::makeMenuResult(const int action) const {
+  MenuResult result{action, pendingOrientation, settingsChanged};
+  result.changeMask = changeMask;
+  return result;
 }
 
 bool EpubReaderMenuActivity::activateSelectedItem() {
@@ -354,33 +373,61 @@ bool EpubReaderMenuActivity::activateSelectedItem() {
 
   if (selectedAction == MenuAction::READER_OPTIONS) {
     const auto before = captureReaderLayoutSettings();
-    startActivityForResult(std::make_unique<ReaderOptionsActivity>(
-                               renderer, mappedInput, saveReaderSettingsCallback, saveReaderSettingsContext,
-                               saveGlobalSettingsCallback, saveGlobalSettingsContext, beginGlobalSettingsEditCallback,
-                               beginGlobalSettingsEditContext, endGlobalSettingsEditCallback,
-                               endGlobalSettingsEditContext, stablePageNumbersAvailable, dictionaryFontFamilyName,
-                               dictionaryFontPointSize, hasDictionaryFontOverride, dictionaryFontChangedForMenu, this),
-                           [this, before](const ActivityResult& result) {
-                             settingsChanged = settingsChanged || haveReaderLayoutSettingsChanged(before);
-                             pendingOrientation = SETTINGS.orientation;  // sync in case orientation changed
-                             if (result.isCancelled) {
-                               finishCancelled();
-                               return;
-                             }
-                             requestUpdate();
-                           });
+    startActivityForResult(
+        std::make_unique<ReaderOptionsActivity>(
+            renderer, mappedInput, saveReaderSettingsCallback, saveReaderSettingsContext, saveGlobalSettingsCallback,
+            saveGlobalSettingsContext, beginGlobalSettingsEditCallback, beginGlobalSettingsEditContext,
+            endGlobalSettingsEditCallback, endGlobalSettingsEditContext, stablePageCount > 0, dictionaryFontFamilyName,
+            dictionaryFontPointSize, hasDictionaryFontOverride, dictionaryFontChangedForMenu, this),
+        [this, before](const ActivityResult& result) {
+          const ReaderSettingsChangeMask changed = classifyReaderSettingsChange(before, captureReaderLayoutSettings());
+          if (changed != ReaderSettingsChangeMask::None) {
+            settingsChanged = true;
+            changeMask = changeMask | changed;
+          }
+          pendingOrientation = SETTINGS.orientation;  // sync in case orientation changed
+          if (result.isCancelled) {
+            finishCancelled();
+            return;
+          }
+          requestUpdate();
+        });
     return true;
   }
 
   if (selectedAction == MenuAction::CONTROLS_OPTIONS) {
+    if (beginGlobalSettingsEditCallback) beginGlobalSettingsEditCallback(beginGlobalSettingsEditContext);
     startActivityForResult(std::make_unique<ControlsOptionsActivity>(renderer, mappedInput),
                            [this](const ActivityResult&) {
+                             if (endGlobalSettingsEditCallback)
+                               endGlobalSettingsEditCallback(endGlobalSettingsEditContext);
                              ActivityResult result;
                              result.isCancelled = true;
-                             result.data = MenuResult{-1, pendingOrientation, settingsChanged};
+                             result.data = makeMenuResult(-1);
                              setResult(std::move(result));
                              finish();
                            });
+    return true;
+  }
+
+  if (selectedAction == MenuAction::GO_TO_STABLE_PAGE) {
+    auto selector = makeUniqueNoThrow<EpubReaderPercentSelectionActivity>(renderer, mappedInput, stableCurrentPage,
+                                                                          stablePageCount);
+    if (!selector) {
+      LOG_ERR("ERM", "Could not allocate stable page selector");
+      requestUpdate();
+      return true;
+    }
+    startActivityForResult(std::move(selector), [this](const ActivityResult& result) {
+      if (result.isCancelled) {
+        requestUpdate();
+        return;
+      }
+      MenuResult menu = makeMenuResult(static_cast<int>(MenuAction::GO_TO_STABLE_PAGE));
+      menu.drawerPage = std::get<PageResult>(result.data).page;
+      setResult(std::move(menu));
+      finish();
+    });
     return true;
   }
 
@@ -407,7 +454,7 @@ bool EpubReaderMenuActivity::activateSelectedItem() {
     return true;
   }
 
-  setResult(MenuResult{static_cast<int>(selectedAction), pendingOrientation, settingsChanged});
+  setResult(makeMenuResult(static_cast<int>(selectedAction)));
   finish();
   return true;
 }
@@ -417,12 +464,16 @@ bool EpubReaderMenuActivity::handleTouchInput() {
   if (mappedInput.wasTabTapped(tabIndex) && tabIndex >= 0) {
     if (mappedInput.hasTouchHardware() && tabIndex == static_cast<int>(TOUCH_LOCK_ICON_INDEX)) {
       SETTINGS.disableReaderTouchscreen = SETTINGS.disableReaderTouchscreen ? 0 : 1;
-      SETTINGS.saveToFile();
+      if (saveGlobalSettingsCallback) {
+        saveGlobalSettingsCallback(saveGlobalSettingsContext);
+      } else {
+        SETTINGS.saveToFile();
+      }
       requestUpdate();
       return true;
     }
     if (mappedInput.hasTouchHardware() && tabIndex == static_cast<int>(TOUCH_HOME_ICON_INDEX)) {
-      setResult(MenuResult{static_cast<int>(MenuAction::GO_HOME), pendingOrientation, settingsChanged});
+      setResult(makeMenuResult(static_cast<int>(MenuAction::GO_HOME)));
       finish();
       return true;
     }
@@ -658,8 +709,8 @@ void EpubReaderMenuActivity::render(RenderLock&&) {
   const int tabBarHeight = readerMenuTabBarHeight(metrics.tabBarHeight, hasTouch);
   const bool tabsAtBottom = readerMenuTabsAtBottom(mappedInput);
 
-  // Header via GUI.drawHeader (already FreeInkUI-themed) for the battery
-  // indicator; the rest of the screen renders through the app.
+  // The menu is a system screen, not reading content: its status indicators
+  // stay visible unless their setting is Hide Always.
   const Rect headerRect = readerMenuHeaderRect(renderer, mappedInput);
   if (mappedInput.hasTouchHardware()) {
     const Rect homeRect = readerMenuHeaderActionRect(headerRect, metrics);
@@ -670,7 +721,7 @@ void EpubReaderMenuActivity::render(RenderLock&&) {
     drawSdkIcon(uiTarget, icon_home_24, homeRect.x + (homeRect.width - tabIconSize) / 2,
                 homeRect.y + (homeRect.height - tabIconSize) / 2);
   } else {
-    GUI.drawHeader(renderer, headerRect, title.c_str(), nullptr, true);
+    GUI.drawHeader(renderer, headerRect, title.c_str());
   }
 
   // Progress summary

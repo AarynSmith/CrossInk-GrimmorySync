@@ -14,13 +14,16 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 #include "../settings/DictionarySelectActivity.h"
 #include "ClipSelectionPaging.h"
 #include "CrossPointSettings.h"
 #include "DictionaryDefinitionActivity.h"
+#include "DictionaryWordParts.h"
 #include "MappedInputManager.h"
 #include "Memory.h"
+#include "PageWordGeometry.h"
 #include "ReaderUtils.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -45,21 +48,16 @@ struct WorkingSetBudget {
   size_t maxSourceWordBytes = 0;
 };
 
-struct WordPartRef {
-  const char* text = nullptr;
-  size_t length = 0;
-  size_t sourceOffset = 0;
-};
-
-bool isDashSeparator(const char* text, const size_t length, const size_t offset) {
-  return offset + 2 < length && static_cast<uint8_t>(text[offset]) == 0xE2 &&
-         static_cast<uint8_t>(text[offset + 1]) == 0x80 &&
-         (static_cast<uint8_t>(text[offset + 2]) == 0x93 || static_cast<uint8_t>(text[offset + 2]) == 0x94);
+template <typename Callback>
+bool forEachPageTextLine(const Page& page, Callback&& callback) {
+  using CallbackType = std::remove_reference_t<Callback>;
+  return page.forEachTextLine(
+      [](const PageTextLine& line, void* context) { return (*static_cast<CallbackType*>(context))(line); }, &callback);
 }
 
-bool containsDashSeparator(const char* text, const size_t length) {
+bool containsDictionaryWordPartSeparator(const char* text, const size_t length) {
   for (size_t i = 0; i < length; ++i) {
-    if (isDashSeparator(text, length, i)) return true;
+    if (dictionaryWordPartSeparatorAt(text, length, i) != DictionaryWordPartSeparator::None) return true;
   }
   return false;
 }
@@ -76,21 +74,6 @@ bool hasVisibleWordText(const char* text) {
     ++cursor;
   }
   return false;
-}
-
-template <typename Sink>
-void forEachWordPart(const char* text, const size_t length, Sink&& sink) {
-  size_t partStart = 0;
-  for (size_t i = 0; i < length;) {
-    if (!isDashSeparator(text, length, i)) {
-      i++;
-      continue;
-    }
-    if (i > partStart) sink(WordPartRef{text + partStart, i - partStart, partStart});
-    i += 3;
-    partStart = i;
-  }
-  if (partStart < length) sink(WordPartRef{text + partStart, length - partStart, partStart});
 }
 
 bool addBudgetBytes(size_t& total, const size_t bytes) {
@@ -129,30 +112,30 @@ int16_t measureWordAdvanceX(const GfxRenderer& renderer, const int fontId, const
 }
 
 int16_t measureWordAdvanceX(const GfxRenderer& renderer, const int fontId, const char* word, const size_t length,
-                            const EpdFontFamily::Style style, const uint8_t bionicBoundary,
-                            const uint16_t bionicSuffixX, char* scratch, const size_t scratchCapacity) {
-  if (bionicBoundary == 0 || bionicSuffixX == 0) {
+                            const EpdFontFamily::Style style, const uint8_t focusBoundary, const uint16_t focusSuffixX,
+                            char* scratch, const size_t scratchCapacity) {
+  if (focusBoundary == 0 || focusSuffixX == 0) {
     return measureWordAdvanceX(renderer, fontId, word, length, style, scratch, scratchCapacity);
   }
-  const size_t suffixStart = std::min<size_t>(bionicBoundary, length);
-  return static_cast<int16_t>(bionicSuffixX + renderer.getTextAdvanceX(fontId, word + suffixStart, style));
+  const size_t suffixStart = std::min<size_t>(focusBoundary, length);
+  return static_cast<int16_t>(focusSuffixX + renderer.getTextAdvanceX(fontId, word + suffixStart, style));
 }
 
 int16_t measureWordAdvanceX(const GfxRenderer& renderer, const int fontId, const char* word, const size_t length,
-                            const EpdFontFamily::Style style, const uint8_t bionicBoundary,
-                            const uint16_t bionicRunOffset, const bool wordIsRtl, char* scratch,
+                            const EpdFontFamily::Style style, const uint8_t focusBoundary,
+                            const uint16_t focusRunOffset, const bool wordIsRtl, char* scratch,
                             const size_t scratchCapacity) {
-  if (!wordIsRtl || bionicBoundary == 0 || bionicRunOffset == 0) {
-    return measureWordAdvanceX(renderer, fontId, word, length, style, bionicBoundary, bionicRunOffset, scratch,
+  if (!wordIsRtl || focusBoundary == 0 || focusRunOffset == 0) {
+    return measureWordAdvanceX(renderer, fontId, word, length, style, focusBoundary, focusRunOffset, scratch,
                                scratchCapacity);
   }
 
   const auto boldStyle = static_cast<EpdFontFamily::Style>(style | EpdFontFamily::BOLD);
   char boldBuf[40];
-  const size_t boldLen = std::min<size_t>({static_cast<size_t>(bionicBoundary), length, sizeof(boldBuf) - 1});
+  const size_t boldLen = std::min<size_t>({static_cast<size_t>(focusBoundary), length, sizeof(boldBuf) - 1});
   memcpy(boldBuf, word, boldLen);
   boldBuf[boldLen] = '\0';
-  return static_cast<int16_t>(bionicRunOffset + renderer.getTextAdvanceX(fontId, boldBuf, boldStyle));
+  return static_cast<int16_t>(focusRunOffset + renderer.getTextAdvanceX(fontId, boldBuf, boldStyle));
 }
 
 bool isRtlWord(const char* word, const bool fallbackRtl) {
@@ -250,23 +233,6 @@ void DictionaryWordSelectActivity::suspendWorkingSet() {
   MemoryBudget::logHeapShape("dict.parent_suspended");
 }
 
-bool DictionaryWordSelectActivity::restoreWorkingSet() {
-  if (!workingSetSuspended_) return true;
-  page = readerPageLoad_(readerContext_, activePageOffset_);
-  if (!page) {
-    LOG_ERR("DICT", "Failed to reload reader page after dictionary definition");
-    return false;
-  }
-  if (!buildWorkingSet(/*consumeInitialConfirm=*/false)) return false;
-  if (suspendedSelectionX_ >= 0 && suspendedSelectionY_ >= 0) {
-    navigator.selectWordAtPoint(suspendedSelectionX_, suspendedSelectionY_,
-                                renderer.getLineHeight(SETTINGS.getReaderFontId()));
-  }
-  workingSetSuspended_ = false;
-  MemoryBudget::logHeapShape("dict.parent_restored");
-  return true;
-}
-
 void DictionaryWordSelectActivity::onExit() {
   controller.onExit();
   navigator.releaseWorkingSet();
@@ -285,7 +251,7 @@ void DictionaryWordSelectActivity::prewarmHighlightGlyphs(int currIdx) {
   auto* fcm = renderer.getFontCacheManager();
   if (!fcm) return;
   uint8_t styleMask = styleToBitMask(w->style);
-  if (w->bionicBoundary > 0) {
+  if (w->focusBoundary > 0) {
     styleMask |= styleToBitMask(static_cast<EpdFontFamily::Style>(w->style | EpdFontFamily::BOLD));
   }
   fcm->prewarmCache(SETTINGS.getReaderFontId(), navigator.getDisplay(*w), styleMask);
@@ -309,11 +275,9 @@ void DictionaryWordSelectActivity::prebuildAdvanceTable() {
   uint16_t codepointCount = 0;
   uint8_t pageStyleMask = 0;
   bool truncated = false;
-  for (const auto& element : page->elements) {
-    if (element->getTag() != TAG_PageLine) continue;
-    const auto* line = static_cast<const PageLine*>(element.get());
-    const auto& block = line->getBlock();
-    if (!block) continue;
+  forEachPageTextLine(*page, [&](const PageTextLine& line) {
+    const auto* block = line.block;
+    if (!block) return true;
     for (uint16_t i = 0; i < block->wordCount(); i++) {
       const auto* cursor = reinterpret_cast<const unsigned char*>(block->wordText(i));
       uint32_t codepoint = 0;
@@ -329,7 +293,8 @@ void DictionaryWordSelectActivity::prebuildAdvanceTable() {
       }
       pageStyleMask |= styleToBitMask(block->wordStyle(i));
     }
-  }
+    return true;
+  });
   if (pageStyleMask == 0) pageStyleMask = styleToBitMask(EpdFontFamily::REGULAR);
   if (truncated) {
     LOG_ERR("DICT", "SD-font advance collector cap hit (%u); remaining glyphs will load on demand",
@@ -399,29 +364,29 @@ bool DictionaryWordSelectActivity::allocateWorkingSet() {
   bool valid = true;
   bool haveRow = false;
   int16_t currentRowY = 0;
-  WordPartRef previousRowLast{};
+  DictionaryWordPart previousRowLast{};
+  bool previousRowLastWasTableText = false;
 
-  const auto addMergedBudget = [&](const WordPartRef& first, const WordPartRef& second, const bool stripLeadingSecond) {
+  const auto addMergedBudget = [&](const DictionaryWordPart& first, const DictionaryWordPart& second,
+                                   const bool stripLeadingSecond) {
     if (first.length == 0 || first.text[first.length - 1] != '-' || first.text[0] == '-') return;
     const size_t secondSkip = stripLeadingSecond && second.length > 0 && second.text[0] == '-' ? 1 : 0;
     const size_t mergedLength = first.length - 1 + second.length - secondSkip;
     if (mergedLength > UINT16_MAX || !addBudgetBytes(budget.textBytes, mergedLength + 1)) valid = false;
   };
 
-  for (const auto& element : page->elements) {
-    if (element->getTag() != TAG_PageLine) continue;
-    const auto* line = static_cast<const PageLine*>(element.get());
-    const auto& block = line->getBlock();
-    if (!block) continue;
+  forEachPageTextLine(*page, [&](const PageTextLine& line) {
+    const auto* block = line.block;
+    if (!block) return true;
     const int16_t screenY = static_cast<int16_t>(
-        line->yPos + marginTop + block->getRubyShift(renderer.getFontAscenderSize(SETTINGS.getReaderFontId())));
+        line.yPos + marginTop + block->getRubyShift(renderer.getFontAscenderSize(SETTINGS.getReaderFontId())));
     for (uint16_t wordIndex = 0; wordIndex < block->wordCount(); ++wordIndex) {
       const char* word = block->wordText(wordIndex);
       const size_t wordLength = block->wordTextLen(wordIndex);
       budget.maxSourceWordBytes = std::max(budget.maxSourceWordBytes, wordLength + 1);
       if (wordLength > UINT16_MAX || !utf8ContainsLookupCharacter(word)) continue;
 
-      forEachWordPart(word, wordLength, [&](const WordPartRef& part) {
+      forEachDictionaryWordPart(word, wordLength, [&](const DictionaryWordPart& part) {
         if (!valid || part.length == 0 || part.length > UINT16_MAX || budget.wordCount >= UINT16_MAX) {
           valid = false;
           return;
@@ -437,17 +402,21 @@ bool DictionaryWordSelectActivity::allocateWorkingSet() {
           currentRowY = screenY;
         } else if (std::abs(static_cast<int>(screenY) - static_cast<int>(currentRowY)) > 2) {
           budget.rowCount++;
-          addMergedBudget(previousRowLast, part, /*stripLeadingSecond=*/true);
+          if (!previousRowLastWasTableText && !line.isTableText) {
+            addMergedBudget(previousRowLast, part, /*stripLeadingSecond=*/true);
+          }
           currentRowY = screenY;
         }
         previousRowLast = part;
+        previousRowLastWasTableText = line.isTableText;
       });
     }
-  }
+    return valid;
+  });
   if (haveRow) budget.rowCount++;
   if (budget.rowCount > static_cast<size_t>(INT16_MAX)) valid = false;
-  if (haveRow && !nextPageFirstWord.empty()) {
-    const WordPartRef next{nextPageFirstWord.c_str(), nextPageFirstWord.size(), 0};
+  if (haveRow && !previousRowLastWasTableText && !nextPageFirstWord.empty()) {
+    const DictionaryWordPart next{nextPageFirstWord.c_str(), nextPageFirstWord.size(), 0};
     addMergedBudget(previousRowLast, next, /*stripLeadingSecond=*/false);
   }
 
@@ -604,11 +573,9 @@ bool DictionaryWordSelectActivity::extractWords() {
       static_cast<int16_t>(renderer.getTextAdvanceX(SETTINGS.getReaderFontId(), " ", EpdFontFamily::REGULAR));
 
   uint16_t pageWordOrdinal = 0;
-  for (const auto& element : page->elements) {
-    if (element->getTag() != TAG_PageLine) continue;
-    const auto* line = static_cast<const PageLine*>(element.get());
-    const auto& block = line->getBlock();
-    if (!block) continue;
+  return forEachPageTextLine(*page, [&](const PageTextLine& line) {
+    const auto* block = line.block;
+    if (!block) return true;
 
     const uint16_t sourceWordCount = block->wordCount();
     const int rubyShift = block->getRubyShift(renderer.getFontAscenderSize(SETTINGS.getReaderFontId()));
@@ -617,49 +584,60 @@ bool DictionaryWordSelectActivity::extractWords() {
       const char* firstWord = block->wordText(0);
       const size_t firstLength = block->wordTextLen(0);
       const auto firstStyle = block->wordStyle(0);
-      const uint8_t firstBionicBoundary = block->bionicBoundary(0);
-      const uint16_t firstBionicSuffixX = block->bionicRunOffset(0);
+      const uint8_t firstFocusBoundary = block->focusBoundary(0);
+      const uint16_t firstFocusSuffixX = block->focusRunOffset(0);
       const bool firstWordIsRtl = isRtlWord(firstWord, block->getBlockStyle().isRtl);
       const int16_t firstWidth =
           measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), firstWord, firstLength, firstStyle,
-                              firstBionicBoundary, firstBionicSuffixX, firstWordIsRtl, sanitizeScratch, scratchHalf);
+                              firstFocusBoundary, firstFocusSuffixX, firstWordIsRtl, sanitizeScratch, scratchHalf);
       const int16_t derivedGap = static_cast<int16_t>(block->wordXpos(1) - block->wordXpos(0) - firstWidth);
       if (derivedGap > naturalSpaceWidth / 2) lineGapWidth = derivedGap;
     }
 
     int lastSelectableWordIndex = -2;
     for (uint16_t wordIndex = 0; wordIndex < sourceWordCount; ++wordIndex) {
-      const int16_t screenX = line->xPos + block->wordXpos(wordIndex) + marginLeft;
-      const int16_t screenY = line->yPos + marginTop + rubyShift;
       const char* wordText = block->wordText(wordIndex);
       const size_t wordLength = block->wordTextLen(wordIndex);
       const auto wordStyle = block->wordStyle(wordIndex);
-      const uint8_t bionicBoundary = block->bionicBoundary(wordIndex);
-      const uint16_t bionicSuffixX = block->bionicRunOffset(wordIndex);
+      const uint8_t focusBoundary = block->focusBoundary(wordIndex);
+      const uint16_t focusSuffixX = block->focusRunOffset(wordIndex);
       const bool wordIsRtl = isRtlWord(wordText, block->getBlockStyle().isRtl);
 
       if (!hasVisibleWordText(wordText)) {
         lastSelectableWordIndex = -2;
         continue;
       }
+      const PageWordGeometry sourceGeometry =
+          pageWordGeometry(renderer, SETTINGS.getReaderFontId(), line, *block, wordIndex);
+      if (sourceGeometry.width <= 0) {
+        lastSelectableWordIndex = -2;
+        continue;
+      }
       const uint16_t sourcePageWordOrdinal = pageWordOrdinal++;
+      const int16_t screenX = static_cast<int16_t>(line.xPos + sourceGeometry.xOffset + marginLeft);
+      const int16_t screenY = static_cast<int16_t>(line.yPos + marginTop + rubyShift);
 
       if (!utf8ContainsLookupCharacter(wordText)) {
         lastSelectableWordIndex = -2;
         continue;
       }
 
-      if (!containsDashSeparator(wordText, wordLength)) {
+      if (!containsDictionaryWordPartSeparator(wordText, wordLength)) {
         int16_t wordWidth;
-        if (bionicBoundary > 0 && bionicSuffixX > 0) {
+        if (focusBoundary > 0 && focusSuffixX > 0) {
           wordWidth = measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), wordText, wordLength, wordStyle,
-                                          bionicBoundary, bionicSuffixX, wordIsRtl, sanitizeScratch, scratchHalf);
+                                          focusBoundary, focusSuffixX, wordIsRtl, sanitizeScratch, scratchHalf);
         } else if (wordIndex + 1 < sourceWordCount) {
           const int16_t raw = static_cast<int16_t>(block->wordXpos(wordIndex + 1) - block->wordXpos(wordIndex));
           wordWidth = std::max(static_cast<int16_t>(1), static_cast<int16_t>(raw - lineGapWidth));
         } else {
           wordWidth = measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), wordText, wordLength, wordStyle,
-                                          bionicBoundary, bionicSuffixX, sanitizeScratch, scratchHalf);
+                                          focusBoundary, focusSuffixX, sanitizeScratch, scratchHalf);
+        }
+        wordWidth = static_cast<int16_t>(std::min<int>(wordWidth, sourceGeometry.width));
+        if (wordWidth <= 0) {
+          lastSelectableWordIndex = -2;
+          continue;
         }
 
         bool joinWithoutSpaceBefore = false;
@@ -669,8 +647,8 @@ bool DictionaryWordSelectActivity::extractWords() {
           const int16_t previousMeasuredWidth = static_cast<int16_t>(
               renderer.getTextAdvanceX(SETTINGS.getReaderFontId(), block->wordText(previousIndex), previousStyle));
           const int16_t currentMeasuredWidth =
-              measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), wordText, wordLength, wordStyle, bionicBoundary,
-                                  bionicSuffixX, wordIsRtl, sanitizeScratch, scratchHalf);
+              measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), wordText, wordLength, wordStyle, focusBoundary,
+                                  focusSuffixX, wordIsRtl, sanitizeScratch, scratchHalf);
           const int currentLeft = screenX;
           const int currentRight = screenX + currentMeasuredWidth;
           auto& previousWord = workingSet_.words[workingSet_.wordCount - 1];
@@ -700,15 +678,21 @@ bool DictionaryWordSelectActivity::extractWords() {
         word.fontId = SETTINGS.getReaderFontId();
         word.isRtl = wordIsRtl;
         word.joinWithoutSpaceBefore = joinWithoutSpaceBefore;
-        word.bionicBoundary = bionicBoundary;
-        word.bionicSuffixX = bionicSuffixX;
+        word.isTableText = line.isTableText;
+        word.focusBoundary = focusBoundary;
+        word.focusSuffixX = focusSuffixX;
         if (!appendWord(word)) return false;
         lastSelectableWordIndex = wordIndex;
         continue;
       }
 
       bool partSucceeded = true;
-      forEachWordPart(wordText, wordLength, [&](const WordPartRef& part) {
+      int fullWordWidth = renderer.getTextAdvanceX(SETTINGS.getReaderFontId(), wordText, wordStyle);
+      if (wordIndex + 1 < sourceWordCount && block->wordXpos(wordIndex + 1) > block->wordXpos(wordIndex)) {
+        fullWordWidth =
+            std::min(fullWordWidth, static_cast<int>(block->wordXpos(wordIndex + 1) - block->wordXpos(wordIndex)));
+      }
+      forEachDictionaryWordPart(wordText, wordLength, [&](const DictionaryWordPart& part) {
         if (!partSucceeded || part.length == 0) return;
         int16_t offsetX = 0;
         if (part.sourceOffset > 0) {
@@ -728,8 +712,12 @@ bool DictionaryWordSelectActivity::extractWords() {
           return;
         }
         const char* storedPart = textPool + offset;
-        const int16_t partWidth = measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), storedPart, part.length,
-                                                      wordStyle, sanitizeScratch, scratchHalf);
+        const int16_t measuredPartWidth = measureWordAdvanceX(renderer, SETTINGS.getReaderFontId(), storedPart,
+                                                              part.length, wordStyle, sanitizeScratch, scratchHalf);
+        const int partOffsetX = dictionaryWordPartVisualOffset(fullWordWidth, offsetX, measuredPartWidth, wordIsRtl);
+        const PageWordGeometry partGeometry =
+            clipPageTextRange(line, block->wordXpos(wordIndex) + partOffsetX, measuredPartWidth);
+        if (partGeometry.width <= 0) return;
         WordSelectNavigator::WordInfo word;
         word.textOffset = offset;
         word.textLen = static_cast<uint16_t>(part.length);
@@ -737,19 +725,21 @@ bool DictionaryWordSelectActivity::extractWords() {
         word.lookupLen = word.textLen;
         word.pageWordOrdinal = sourcePageWordOrdinal;
         word.sourceWordByteOffset = static_cast<uint16_t>(part.sourceOffset);
-        word.screenX = static_cast<int16_t>(screenX + offsetX);
+        word.screenX = static_cast<int16_t>(line.xPos + marginLeft + partGeometry.xOffset);
         word.screenY = screenY;
-        word.width = partWidth;
+        word.width = static_cast<int16_t>(partGeometry.width);
         word.style = wordStyle;
         word.fontId = SETTINGS.getReaderFontId();
         word.isRtl = wordIsRtl;
+        word.compoundSeparatorBefore = static_cast<uint8_t>(part.separatorBefore);
+        word.isTableText = line.isTableText;
         if (!appendWord(word)) partSucceeded = false;
       });
       if (!partSucceeded) return false;
       lastSelectableWordIndex = -2;
     }
-  }
-  return true;
+    return true;
+  });
 }
 
 bool DictionaryWordSelectActivity::captureCurrentClippingRequest(DictionaryClippingRequest& request) const {
@@ -938,6 +928,7 @@ bool DictionaryWordSelectActivity::mergeHyphenatedWords() {
     const size_t nextWordIndex = nextRow.firstWord;
     auto& last = workingSet_.words[lastWordIndex];
     auto& next = workingSet_.words[nextWordIndex];
+    if (last.isTableText || next.isTableText) continue;
     const char* lastText = textPool + last.textOffset;
     if (!utf8EndsWithHyphen(lastText, last.textLen) || lastText[0] == '-') continue;
 
@@ -961,7 +952,7 @@ bool DictionaryWordSelectActivity::mergeHyphenatedWords() {
     if (lastRow.wordCount > 0) {
       auto& last = workingSet_.words[lastRow.firstWord + lastRow.wordCount - 1];
       const char* lastText = textPool + last.textOffset;
-      if (utf8EndsWithHyphen(lastText, last.textLen) && lastText[0] != '-') {
+      if (!last.isTableText && utf8EndsWithHyphen(lastText, last.textLen) && lastText[0] != '-') {
         uint16_t mergedOffset = 0;
         if (!appendMergedText(lastText, last.textLen - 1, nextPageFirstWord.c_str(), nextPageFirstWord.size(),
                               mergedOffset)) {
@@ -1236,6 +1227,13 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
     nextRenderMode_ = RenderMode::FullPage;
     prevHighlightIdx_ = -1;
     return;
+  }
+
+  if (page->hasImages()) {
+    GfxRenderer::FrameBufferLoan loan(renderer);
+    page->prepareImageCaches();
+    loan.end();
+    renderer.clearScreen(ReaderUtils::readerBackgroundColor());
   }
 
   // Font prewarm: scan pass accumulates text, then prewarm, then real render.

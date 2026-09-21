@@ -137,6 +137,31 @@ size_t buttonIndex(MappedInputManager::Button button) { return static_cast<size_
 
 }  // namespace
 
+void MappedInputManager::update() const {
+  gpio.update();
+  expireReleaseSuppressions();
+}
+
+bool MappedInputManager::wasPhysicallyReleased(const Button button) const {
+#ifdef SIMULATOR
+  if (simulatorReleased[buttonIndex(button)]) {
+    return true;
+  }
+#endif
+  return mapButton(button, &HalGPIO::wasReleased);
+}
+
+void MappedInputManager::expireReleaseSuppressions() const {
+  ReleaseSuppression::FrameState state;
+  state.backHeld = isPhysicalPressed(Button::Back);
+  state.backReleased = wasPhysicallyReleased(Button::Back);
+  state.confirmHeld = isPhysicalPressed(Button::Confirm);
+  state.confirmReleased = wasPhysicallyReleased(Button::Confirm);
+  state.powerHeld = isPhysicalPressed(Button::Power);
+  state.powerReleased = wasPhysicallyReleased(Button::Power);
+  releaseSuppression.expireAfterReleaseFrame(state);
+}
+
 bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint8_t) const) const {
   const auto sideLayout = static_cast<CrossPointSettings::SIDE_BUTTON_LAYOUT>(SETTINGS.sideButtonLayout);
   const auto side = mapSideLayoutForReaderOrientation(kSideLayouts[sideLayout], readerMode);
@@ -584,9 +609,9 @@ MappedInputManager::SwipeDir MappedInputManager::wasSwipe() const {
 
 bool MappedInputManager::wasBackGesture() const {
   if (!touchInputEnabled()) return false;
-  // Tap-only page-turn mode must not let a right swipe from the left edge
-  // become the reader's Back/Home action.
-  if (readerMode && SETTINGS.pageTurnGesture == CrossPointSettings::TAP_ONLY) {
+  // A disabled previous-page swipe must not fall through to Back/Home.
+  if (readerMode && SETTINGS.previousPageGesture != CrossPointSettings::TAP_AND_SWIPE &&
+      SETTINGS.previousPageGesture != CrossPointSettings::SWIPE_ONLY) {
     return false;
   }
   // Back = left-to-right swipe starting near the left edge. Edge-anchored so that
@@ -655,21 +680,35 @@ bool MappedInputManager::wasMenuGesture() const {
 
 bool MappedInputManager::wasReaderMenuGesture() const {
   const SwipeDir direction = wasSwipe();
+#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
+  return direction == SwipeDir::Up;
+#else
   return hasHomeKeyHardware() ? direction == SwipeDir::Up : direction == SwipeDir::Down;
+#endif
 }
 
 bool MappedInputManager::wasReaderHomeGesture() const {
   // X4 Pro's capacitive Home key remains the reader's Home action. Only the
   // touch gesture changes in reader mode: other touch boards use an upward
   // swipe across the page.
+#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
+  // Sticky uses swipe up for the bottom reader drawer and swipe down for the
+  // reader-details panel. Home remains available from that panel's header.
+  return false;
+#else
   if (hasHomeKeyHardware()) {
     return wasHomeGesture();
   }
   return wasSwipe() == SwipeDir::Up;
+#endif
 }
 
 bool MappedInputManager::wasReaderLightPanelGesture() const {
+#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
+  return wasSwipe() == SwipeDir::Down;
+#else
   return hasHomeKeyHardware() && wasSwipe() == SwipeDir::Down;
+#endif
 }
 
 bool MappedInputManager::wasHomeGesture() const {
@@ -726,7 +765,7 @@ bool MappedInputManager::wasPressed(const Button button) const {
     if (powerAsConfirmInReaderMode && gpio.wasPressed(HalGPIO::BTN_POWER)) {
       // The active reader popup owns this Power press. Keep its configured
       // short/long action from firing after the popup confirms on press.
-      suppressPowerRelease = true;
+      releaseSuppression.suppressPower();
       return true;
     }
 
@@ -750,9 +789,9 @@ bool MappedInputManager::wasReleased(const Button button) const {
     return true;
   }
 #ifdef SIMULATOR
-  if (simulatorReleased[buttonIndex(button)]) {
-    return true;
-  }
+  const bool simulatedRelease = simulatorReleased[buttonIndex(button)];
+#else
+  constexpr bool simulatedRelease = false;
 #endif
 
   if (button == Button::Back) {
@@ -761,17 +800,17 @@ bool MappedInputManager::wasReleased(const Button button) const {
     }
 
 #if CROSSINK_APP_CAP_TOUCH
-    if (!mapButton(button, &HalGPIO::wasReleased) && !wasFrontButtonHintTapped(mappedFrontButtonFor(button))) {
+    if (!simulatedRelease && !mapButton(button, &HalGPIO::wasReleased) &&
+        !wasFrontButtonHintTapped(mappedFrontButtonFor(button))) {
       return false;
     }
 #else
-    if (!mapButton(button, &HalGPIO::wasReleased)) {
+    if (!simulatedRelease && !mapButton(button, &HalGPIO::wasReleased)) {
       return false;
     }
 #endif
 
-    if (suppressBackRelease) {
-      suppressBackRelease = false;
+    if (releaseSuppression.consumeBackRelease()) {
       return false;
     }
 
@@ -779,9 +818,9 @@ bool MappedInputManager::wasReleased(const Button button) const {
   }
 
   if (button == Button::Confirm) {
-    if (mapButton(button, &HalGPIO::wasReleased) || wasFrontButtonHintTapped(mappedFrontButtonFor(button))) {
-      if (suppressConfirmRelease) {
-        suppressConfirmRelease = false;
+    if (simulatedRelease || mapButton(button, &HalGPIO::wasReleased) ||
+        wasFrontButtonHintTapped(mappedFrontButtonFor(button))) {
+      if (releaseSuppression.consumeConfirmRelease()) {
         return false;
       }
       return true;
@@ -791,14 +830,11 @@ bool MappedInputManager::wasReleased(const Button button) const {
       return false;
     }
 
-    if (suppressConfirmRelease) {
-      suppressConfirmRelease = false;
-      suppressPowerConfirmRelease = false;
+    if (releaseSuppression.consumeConfirmRelease()) {
       return false;
     }
 
-    if (suppressPowerConfirmRelease) {
-      suppressPowerConfirmRelease = false;
+    if (releaseSuppression.consumePowerConfirmRelease()) {
       return false;
     }
 
@@ -809,16 +845,18 @@ bool MappedInputManager::wasReleased(const Button button) const {
   }
 
   if (button == Button::Power) {
-    if (!mapButton(button, &HalGPIO::wasReleased)) {
+    const bool released = simulatedRelease || mapButton(button, &HalGPIO::wasReleased);
+    if (!released) {
+      // A release edge stays visible for one full input loop. Once that loop
+      // has passed, drop a stale suppression before the next Power press.
       return false;
     }
 
-    // Only consume a release belonging to a Power press that was actually
-    // routed to Confirm. `powerAsConfirmInReaderMode` is an activity
-    // capability, not evidence that this particular click confirmed a modal:
-    // global Power actions must still work in reader menus.
-    if (suppressPowerRelease) {
-      suppressPowerRelease = false;
+    // InputManager exposes the same release edge to every caller in this
+    // loop. Keep the suppression set until the edge expires so the global
+    // shortcut dispatcher cannot consume it first and leave the reader's
+    // later handler to run the configured short-Power action.
+    if (releaseSuppression.consumePowerRelease()) {
       return false;
     }
 
@@ -826,7 +864,7 @@ bool MappedInputManager::wasReleased(const Button button) const {
   }
 
   const uint8_t frontButton = mappedFrontButtonFor(button);
-  return mapButton(button, &HalGPIO::wasReleased) ||
+  return simulatedRelease || mapButton(button, &HalGPIO::wasReleased) ||
          (frontButton != kNoButton && wasFrontButtonHintTapped(frontButton));
 }
 
@@ -851,10 +889,19 @@ bool MappedInputManager::isPressed(const Button button) const {
            gpio.getHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
   }
 
-  if (button == Button::Power && suppressPowerRelease) {
+  if (button == Button::Power && releaseSuppression.isPowerReleaseSuppressed()) {
     return false;
   }
 
+  return mapButton(button, &HalGPIO::isPressed);
+}
+
+bool MappedInputManager::isPhysicalPressed(const Button button) const {
+#ifdef SIMULATOR
+  if (simulatorHeld[buttonIndex(button)]) {
+    return true;
+  }
+#endif
   return mapButton(button, &HalGPIO::isPressed);
 }
 

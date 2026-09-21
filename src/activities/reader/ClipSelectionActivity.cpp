@@ -16,6 +16,7 @@
 #include "clippings/ClipTextBuilder.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/InputReleaseGuard.h"
 
 namespace {
 
@@ -29,7 +30,8 @@ bool hasEmSpace(const char* text) { return text[0] == '\xe2' && text[1] == '\x80
 ClipSelectionActivity::ClipSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                              ClipWordStore wordStore, const int fontId, Section& section,
                                              const int startPageInSection, const int marginTop, const int marginLeft,
-                                             const DictionaryClippingRequest* dictionaryRequest)
+                                             const DictionaryClippingRequest* dictionaryRequest,
+                                             const bool ignoreInitialBackRelease)
     : Activity("ClipSelection", renderer, mappedInput),
       wordStore(std::move(wordStore)),
       renderFontId(fontId),
@@ -38,6 +40,7 @@ ClipSelectionActivity::ClipSelectionActivity(GfxRenderer& renderer, MappedInputM
       marginTop(marginTop),
       marginLeft(marginLeft),
       hasDictionaryRequest(dictionaryRequest != nullptr),
+      ignoreInitialBackRelease(ignoreInitialBackRelease),
       dictionaryRequest(dictionaryRequest ? *dictionaryRequest : DictionaryClippingRequest{}) {}
 
 void ClipSelectionActivity::onEnter() {
@@ -45,6 +48,8 @@ void ClipSelectionActivity::onEnter() {
   // Clipping needs direct word selection even when touch is disabled for the
   // reader. onExit() restores the reader's configured touch state.
   mappedInput.setReaderTouchscreenOverride(true);
+  ignoreInitialConfirmRelease = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+  ignoreInitialPowerRelease = mappedInput.isPressed(MappedInputManager::Button::Power);
 
   if (wordStore.words.empty()) {
     LOG_ERR("CLIP", "No words available for selection");
@@ -237,8 +242,15 @@ void ClipSelectionActivity::positionCursorAtInitialPageCenter() {
 }
 
 void ClipSelectionActivity::loop() {
-  const int total = static_cast<int>(readingOrderSize);
   using Button = MappedInputManager::Button;
+
+  if (InputReleaseGuard::consumeInitialRelease(mappedInput, Button::Back, ignoreInitialBackRelease) ||
+      InputReleaseGuard::consumeInitialRelease(mappedInput, Button::Power, ignoreInitialPowerRelease) ||
+      InputReleaseGuard::consumeInitialRelease(mappedInput, Button::Confirm, ignoreInitialConfirmRelease)) {
+    return;
+  }
+
+  const int total = static_cast<int>(readingOrderSize);
 
   auto moveCursor = [this](const int nextOrderIdx) {
     if (nextOrderIdx == cursorIdx || nextOrderIdx < 0 || nextOrderIdx >= static_cast<int>(readingOrderSize)) return;
@@ -324,6 +336,12 @@ void ClipSelectionActivity::loop() {
   }
 
   if (mappedInput.wasReleased(Button::Back)) {
+    if (ignoreInitialBackRelease) {
+      // A long Back press can launch this activity. Its release belongs to the
+      // shortcut, not to the selection screen that has just opened.
+      ignoreInitialBackRelease = false;
+      return;
+    }
     if (startMarkIdx != -1) {
       startMarkIdx = -1;
       requestUpdate();
@@ -361,6 +379,16 @@ bool ClipSelectionActivity::isWithinCurrentPageEndDwellSlop(const int x, const i
   return word.pageIdx == currentDisplayPage && ClipSelectionPaging::isWithinPageEndDwellSlop(word, x, y);
 }
 
+uint16_t ClipSelectionActivity::tableSelectionForRange(const int from, const int to) const {
+  const WordRef& first = wordStore.words[readingOrder[from]];
+  const WordRef& last = wordStore.words[readingOrder[to]];
+  if (first.pageIdx != last.pageIdx || first.tableSelection == UINT16_MAX ||
+      first.tableSelection != last.tableSelection) {
+    return UINT16_MAX;
+  }
+  return first.tableSelection;
+}
+
 void ClipSelectionActivity::confirmSelection() {
   if (startMarkIdx == -1) {
     startMarkIdx = cursorIdx;
@@ -368,14 +396,18 @@ void ClipSelectionActivity::confirmSelection() {
     return;
   }
 
-  const int total = static_cast<int>(readingOrderSize);
   const int from = std::min(startMarkIdx, cursorIdx);
   const int to = std::max(startMarkIdx, cursorIdx);
-  auto result =
-      ClipTextBuilder::build(wordStore, readingOrder.data(), from, to, total, startPageInSection, section.pageCount);
+  const uint16_t tableSelection = tableSelectionForRange(from, to);
+  auto result = ClipTextBuilder::build(wordStore, readingOrder.data(), from, to, startPageInSection, section.pageCount,
+                                       nullptr, tableSelection);
   if (const auto paragraphIndex = section.getParagraphIndexForPage(result.sectionPage)) {
     result.paragraphIndex = *paragraphIndex;
   }
+  // onExit() restores savedSectionPage so cancelling a clipping does not move
+  // the reader. A confirmed selection instead resumes at the final cursor,
+  // including when that cursor advanced onto the next page.
+  savedSectionPage = startPageInSection + wordStore.words[readingOrder[cursorIdx]].pageIdx;
   setResult(std::move(result));
   finish();
 }
@@ -434,8 +466,8 @@ bool ClipSelectionActivity::finishDictionarySelection() {
       dictionaryRequest.firstPageOffset,     dictionaryRequest.firstPageWordOrdinal,
       dictionaryRequest.firstWordByteOffset, dictionaryRequest.lastPageOffset,
       dictionaryRequest.lastPageWordOrdinal, dictionaryRequest.lastWordByteEndOffset};
-  auto result = ClipTextBuilder::build(wordStore, readingOrder.data(), from, to, static_cast<int>(readingOrderSize),
-                                       startPageInSection, section.pageCount, &selectionBounds);
+  auto result = ClipTextBuilder::build(wordStore, readingOrder.data(), from, to, startPageInSection, section.pageCount,
+                                       &selectionBounds);
   if (const auto paragraphIndex = section.getParagraphIndexForPage(result.sectionPage)) {
     result.paragraphIndex = *paragraphIndex;
   }
@@ -443,6 +475,10 @@ bool ClipSelectionActivity::finishDictionarySelection() {
     LOG_ERR("CLIP", "Dictionary clipping text is empty");
     return false;
   }
+  // Dictionary touch-drag selection skips confirmSelection(), so retain its
+  // final page here before onExit() restores the reader position. The request
+  // records the actual drag endpoint, rather than the first clipping page.
+  savedSectionPage = startPageInSection + lastRequestedWord->pageIdx;
   setResult(std::move(result));
   finish();
   return true;
@@ -482,6 +518,11 @@ bool ClipSelectionActivity::switchToPage(const int pageIdx) {
   // prewarming so its chunks do not crowd out the contiguous glyph bitmap.
   resetSavedBufferChunks();
   hasSavedBuffer = false;
+
+  if (page->hasImages()) {
+    GfxRenderer::FrameBufferLoan loan(renderer);
+    page->prepareImageCaches();
+  }
 
   if (auto* fcm = renderer.getFontCacheManager()) {
     bool renderWithFallback = false;
@@ -524,26 +565,19 @@ void ClipSelectionActivity::applyWordStyle(const WordRef& word, const ClipWordSt
   const int drawX = word.x + skipX;
   const int drawW = word.w - skipX;
   if (drawW <= 0) return;
-  const bool foregroundBlack = ReaderUtils::readerForegroundBlack();
-
   const bool fill = (style.flags & ClipWordStyle::FILL) != 0;
   if (fill) {
     // Build the highlight from the existing framebuffer instead of redrawing
     // the word, which avoids font-cache work on every selection step.
     for (int y = word.y; y < word.y + word.h; y += 2) {
       for (int x = drawX; x < drawX + drawW; x += 2) {
-        renderer.drawPixel(x, y, foregroundBlack);
+        renderer.drawPixel(x, y, true);
       }
-    }
-    if (!foregroundBlack) {
-      // Dark mode starts with white text on black. Inverting after adding the
-      // dither produces black text on a light-gray highlight.
-      renderer.invertRect(drawX, word.y, drawW, word.h);
     }
   }
 
   if ((style.flags & ClipWordStyle::BORDER) != 0) {
-    renderer.drawRect(drawX, word.y, drawW, word.h, foregroundBlack);
+    renderer.drawRect(drawX, word.y, drawW, word.h, true);
   }
 }
 
@@ -566,9 +600,11 @@ void ClipSelectionActivity::drawHighlights() {
   if (startMarkIdx != -1) {
     const int from = std::min(startMarkIdx, cursorIdx);
     const int to = std::max(startMarkIdx, cursorIdx);
+    const uint16_t tableSelection = tableSelectionForRange(from, to);
     for (int i = from; i <= to; i++) {
       const WordRef& word = wordStore.words[readingOrder[i]];
-      if (word.pageIdx == currentDisplayPage) {
+      if (word.pageIdx == currentDisplayPage &&
+          (tableSelection == UINT16_MAX || word.tableSelection == tableSelection)) {
         applyWordStyle(word, selectionStyle);
       }
     }

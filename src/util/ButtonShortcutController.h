@@ -21,7 +21,7 @@ class ButtonShortcutController {
     ForceRefresh = 10,
     ToggleFont = 11,
     ToggleGuideDots = 12,
-    ToggleBionicReading = 13,
+    ToggleFocusReading = 13,
     CyclePageTurn = 14,
     SyncProgress = 15,
     FileTransfer = 16,
@@ -129,13 +129,13 @@ class ButtonShortcutController {
     toggleQuickLock(nowMs, QuickLockTrigger::LongPower, true);
     return true;
   }
-  void restoreQuickLock(uint32_t nowMs, QuickLockTrigger trigger) {
-    if (!quickLockState_.isLocked()) {
-      // Older state files did not retain the activating shortcut. Keep their
-      // established Power-release escape route for this one migration wake.
-      toggleQuickLock(nowMs, trigger == QuickLockTrigger::None ? QuickLockTrigger::ShortPower : trigger,
-                      trigger == QuickLockTrigger::LongPower);
+  bool tryUnlockWithTrigger(uint32_t nowMs, QuickLockTrigger trigger) {
+    if (trigger == QuickLockTrigger::None || trigger == QuickLockTrigger::LongPower || !quickLockState_.isLocked() ||
+        quickLockTrigger_ != trigger) {
+      return false;
     }
+    toggleQuickLock(nowMs, trigger);
+    return true;
   }
   bool shouldQuickLockSleep(uint32_t nowMs, uint32_t timeoutMs) const {
     return quickLockState_.shouldSleep(nowMs, timeoutMs);

@@ -244,7 +244,11 @@ uint8_t migrateTiltDirectionValue(const uint8_t direction) {
 }  // namespace
 
 const char* CrossPointSettings::getDefaultDeviceName() {
+#if (defined(FREEINK_DEVICE_X4CLASSIC) && FREEINK_DEVICE_X4CLASSIC) || defined(SIMULATOR_DEVICE_X4_CLASSIC)
+  return "X4 Classic";
+#endif
   if (BoardConfig::isSticky()) return "Sticky";
+  if (BoardConfig::isX4Pro()) return "CrossInk X4 Pro";
   if (gpio.deviceIsX3()) return "CrossInk X3";
   if (gpio.deviceIsX4()) return "CrossInk X4";
   return "CrossInk";
@@ -475,11 +479,13 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   }
   doc["quickActionsTrigger"] = quickActionsTrigger;
   doc["language"] = (language < getLanguageCount()) ? LANGUAGE_CODES[language] : "EN";
+  if (keyboardLayouts != 0) doc["keyboardLayouts"] = keyboardLayouts;
   doc["tiltPageTurnDirectionSchema"] = TILT_DIRECTION_SCHEMA_CURRENT;
   doc["clockDateHasBeenSynced"] = clockDateHasBeenSynced;
+  doc["screenInverted"] = screenInverted;
 }
 
-bool CrossPointSettings::fromJson(JsonVariantConst doc) {
+bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint) {
   std::lock_guard<std::mutex> lock(_mutex);
   bool needsResave = false;
   auto clamp = [](const uint8_t value, const uint8_t maxValue, const uint8_t fallback) {
@@ -491,6 +497,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
       !doc["tiltPageTurnDirection"].isNull() &&
       ((doc["tiltPageTurnDirectionSchema"] | static_cast<uint8_t>(1)) < TILT_DIRECTION_SCHEMA_CURRENT);
   if (doc["statusBarChapterPageCount"].isNull()) applyLegacyStatusBarSettings(*this);
+  screenInverted = clamp(doc["screenInverted"] | screenInverted, 2, screenInverted);
 
   for (const auto& info : getBaseSettingsList()) {
     if (!info.key || (!info.valuePtr && !info.value16Ptr && !info.stringOffset)) continue;
@@ -583,8 +590,30 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
     this->*(info.valuePtr) = value;
   }
 
-  // Night Mode used to be persisted per book as readerDarkMode. Preserve a
-  // user's existing preference when moving it to the global display setting.
+  // Only the generic-file fallback imports CrossPoint's combined touch mode.
+  // Explicit CrossInk gesture keys identify a CrossInk document, even at the old path.
+  if (importingCrossPoint && doc["pageTurnGesture"].isNull() && doc["previousPageGesture"].isNull()) {
+    disableReaderTouchscreen = 0;
+    if (doc["touchReaderControls"].is<uint8_t>()) {
+      const uint8_t mode = doc["touchReaderControls"].as<uint8_t>();
+      if (mode <= 3) {
+        touchReaderControls = mode == 0 ? TOUCH_READER_OFF : TOUCH_READER_ON;
+        // CrossPoint: 0=off, 1=tap, 2=swipe, 3=inverted tap.
+        pageTurnGesture = mode == 0 ? TAP_AND_SWIPE : mode == 1 ? TAP_ONLY : mode == 2 ? SWIPE_ONLY : INVERTED_TAP;
+        previousPageGesture = pageTurnGesture;
+      }
+    }
+    needsResave = true;
+  }
+
+  // The old gesture setting controlled both directions. Preserve it on upgrade.
+  if (doc["previousPageGesture"].isNull()) {
+    previousPageGesture = pageTurnGesture;
+    needsResave = true;
+  }
+
+  // Older global settings files named the display preference readerDarkMode.
+  // Preserve it when moving to the global screenInverted setting.
   if (doc["screenInverted"].isNull() && !doc["readerDarkMode"].isNull()) {
     screenInverted = clamp(doc["readerDarkMode"] | static_cast<uint8_t>(0), 2, 0);
     needsResave = true;
@@ -737,6 +766,9 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   if (doc["language"].is<const char*>()) {
     language = static_cast<uint8_t>(I18n::languageFromCode(doc["language"].as<const char*>()));
   }
+  if (doc["keyboardLayouts"].is<uint16_t>()) {
+    keyboardLayouts = doc["keyboardLayouts"].as<uint16_t>();
+  }
   clockDateHasBeenSynced = clamp(doc["clockDateHasBeenSynced"] | static_cast<uint8_t>(0), 2, 0);
 
   if (needsResave) requestResave();
@@ -764,7 +796,7 @@ bool CrossPointSettings::loadFromFile() {
       {
         std::lock_guard<std::mutex> storeLock(storeMutex);
         resaveRequested = false;
-        result = fromJson(doc.as<JsonVariantConst>());
+        result = fromJson(doc.as<JsonVariantConst>(), migrateToCurrentPath);
         resave = resaveRequested;
         resaveRequested = false;
       }
@@ -979,7 +1011,7 @@ ReaderRenderSpec CrossPointSettings::readerRenderSpec(const uint16_t viewportWid
   spec.hyphenationEnabled = hyphenationEnabled != 0;
   spec.embeddedStyle = embeddedStyle != 0;
   spec.imageRendering = imageRendering;
-  spec.bionicReadingEnabled = bionicReadingEnabled != 0;
+  spec.focusReadingEnabled = focusReadingEnabled != 0;
   spec.guideReadingEnabled = guideReadingEnabled != 0;
   spec.wordSpacing = wordSpacing;
   spec.renderMode = renderMode;

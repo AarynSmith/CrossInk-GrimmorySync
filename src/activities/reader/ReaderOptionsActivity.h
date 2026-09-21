@@ -68,10 +68,11 @@ class ReaderOptionsActivity final : public Activity {
   void openDictionaryFontPicker(const SettingInfo& setting);
   void openDictionaryFontSizePicker(const SettingInfo& setting);
   void openScreenMarginPicker(const SettingInfo& setting);
+  void openWordSpacingPicker();
   void toggleCurrentSetting();
   void openLineHeightPicker();
   void persistReaderSettings();
-  void persistGlobalSettings();
+  void persistGlobalSettings() override;
   void beginGlobalSettingsEdit();
   void endGlobalSettingsEdit();
   static void optionsScreen(UiApp::ScreenType& screen, void* user);

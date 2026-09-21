@@ -22,9 +22,18 @@ constexpr bool hasCompleteWindow(const bool enabled, const uint16_t startTimeOfD
          startTimeOfDay != endTimeOfDay;
 }
 
-constexpr bool shouldApplyOnWakeSchedule(const bool isSilentReboot, const bool restoreOnWake,
+// A silent restart is an internal recovery step, so it must preserve the
+// current frontlight state instead of applying wake or schedule policy.
+constexpr bool shouldPreserveLightAcrossRestart(const bool isSilentReboot) { return isSilentReboot; }
+
+constexpr bool shouldRestoreLightOnStart(const bool preserveLightAcrossRestart, const bool restoreOnWake,
                                          const bool wasLightOnBeforeSleep) {
-  return !isSilentReboot && (!restoreOnWake || !wasLightOnBeforeSleep);
+  return wasLightOnBeforeSleep && (preserveLightAcrossRestart || restoreOnWake);
+}
+
+constexpr bool shouldApplyOnWakeSchedule(const bool preserveLightAcrossRestart, const bool restoreOnWake,
+                                         const bool wasLightOnBeforeSleep) {
+  return !preserveLightAcrossRestart && (!restoreOnWake || !wasLightOnBeforeSleep);
 }
 
 constexpr TimeOfDay timeOfDayFromMinutes(const uint16_t timeOfDay) {

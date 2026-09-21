@@ -1,4 +1,6 @@
 #pragma once
+#include <HalDisplay.h>
+
 #include <array>
 #include <functional>
 #include <optional>
@@ -31,12 +33,15 @@ class HomeActivity final : public Activity {
   int lastCarouselBookIndex = 0;  // remembered position when leaving carousel row
   int carouselCoverTouchDownIndex = -1;
   bool carouselCoverTouchDownWasSelected = false;
+  // Touch menus use a momentary pressed state. Keep it separate from the
+  // keyboard selection so a returned Home screen cannot retain an icon tint.
+  int carouselMenuTouchDownIndex = -1;
   bool recentsLoading = false;
   bool recentsLoaded = false;
   bool firstRenderDone = false;
-  // Silent restarts keep the panel's previous frame. The first Home paint must
-  // use a clean waveform so X4 panels do not diff against a WiFi screen.
-  bool initialFullRefresh = false;
+  // Silent restarts keep the panel's previous frame. The first Home paint may
+  // need a clean waveform so X4 panels do not diff against a WiFi screen.
+  HalDisplay::RefreshMode initialRefreshMode = HalDisplay::FAST_REFRESH;
   bool hasReadingStats = false;
   bool hasBookmarks = false;
   bool hasClippings = false;
@@ -49,6 +54,9 @@ class HomeActivity final : public Activity {
   int minimalHomeNavIndex = -1;
   bool coverRendered = false;      // Track if cover has been rendered once
   bool coverBufferStored = false;  // Track if cover buffer is stored
+  // Cached cover pixels already include Dark Mode's image-polarity correction.
+  // They must be redrawn rather than reused when the output polarity changes.
+  bool coverBufferInverted = false;
   // Home can be entered while Back is still held (e.g. leaving Settings with
   // Back): ignore that stale release until a fresh press is seen here.
   bool backPressSeen = false;
@@ -76,6 +84,7 @@ class HomeActivity final : public Activity {
 
   uint8_t* carouselFrames[kCarouselFrameCount] = {};
   bool carouselFramesReady = false;
+  bool carouselFramesInverted = false;
   bool carouselWarmupPending = false;
 
   std::vector<RecentBook> recentBooks;
@@ -97,6 +106,7 @@ class HomeActivity final : public Activity {
   bool restoreCoverBuffer();  // Restore frame buffer from stored cover
   void freeCoverBuffer();     // Free the stored cover buffer
   void invalidateCoverCache();
+  void invalidatePolarityMismatchedCaches();
   bool preRenderCarouselFrames(bool showProgressPopup = false);
   void freeCarouselFrames();
   bool allocateCarouselFrameSlots(int targetFrameCount);
@@ -120,10 +130,11 @@ class HomeActivity final : public Activity {
 
  public:
   explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                        HomeMenuItem initialMenuItemValue = HomeMenuItem::NONE, bool initialFullRefreshValue = false,
+                        HomeMenuItem initialMenuItemValue = HomeMenuItem::NONE,
+                        HalDisplay::RefreshMode initialRefreshModeValue = HalDisplay::FAST_REFRESH,
                         std::string initialBookPathValue = {})
       : Activity("Home", renderer, mappedInput),
-        initialFullRefresh(initialFullRefreshValue),
+        initialRefreshMode(initialRefreshModeValue),
         initialMenuItem(initialMenuItemValue),
         initialBookPath(std::move(initialBookPathValue)) {}
   void onEnter() override;
@@ -135,4 +146,8 @@ class HomeActivity final : public Activity {
   bool blocksGlobalInput() const override { return quickActionsPopup.isActive(); }
   bool handleShortcutAction(CrossPointSettings::SHORT_PWRBTN action) override;
   std::string getCurrentBookPath() const override;
+  std::string getCurrentBookTitle() const override;
+  std::unique_ptr<Activity> createFrontlightReadingStatsActivity() override;
+  void onFrontlightPanelClosed() override;
+  bool handleFrontlightPanelResult(const FrontlightPanelResult& result) override;
 };

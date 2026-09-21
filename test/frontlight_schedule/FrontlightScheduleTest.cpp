@@ -21,6 +21,19 @@ TEST(FrontlightSchedule, RestoreOnWakeFallsThroughToScheduleOnlyWhenPreviouslyOf
   EXPECT_FALSE(FrontlightSchedule::shouldApplyOnWakeSchedule(true, false, false));
 }
 
+TEST(FrontlightSchedule, SilentRestartPreservesLightStateWithoutWakePolicy) {
+  EXPECT_TRUE(FrontlightSchedule::shouldPreserveLightAcrossRestart(/*isSilentReboot=*/true));
+  EXPECT_FALSE(FrontlightSchedule::shouldPreserveLightAcrossRestart(/*isSilentReboot=*/false));
+  EXPECT_TRUE(FrontlightSchedule::shouldRestoreLightOnStart(
+      /*preserveLightAcrossRestart=*/true, /*restoreOnWake=*/false, /*wasLightOnBeforeSleep=*/true));
+  EXPECT_FALSE(FrontlightSchedule::shouldRestoreLightOnStart(
+      /*preserveLightAcrossRestart=*/true, /*restoreOnWake=*/true, /*wasLightOnBeforeSleep=*/false));
+  EXPECT_FALSE(FrontlightSchedule::shouldApplyOnWakeSchedule(
+      /*preserveLightAcrossRestart=*/true, /*restoreOnWake=*/false, /*wasLightOnBeforeSleep=*/true));
+  EXPECT_FALSE(FrontlightSchedule::shouldApplyOnWakeSchedule(
+      /*preserveLightAcrossRestart=*/true, /*restoreOnWake=*/true, /*wasLightOnBeforeSleep=*/false));
+}
+
 TEST(FrontlightSchedule, SameEndpointIsAnEmptyWindow) {
   EXPECT_FALSE(FrontlightSchedule::hasCompleteWindow(true, timeOfDay(18), timeOfDay(18)));
   EXPECT_FALSE(FrontlightSchedule::containsTimeOfDay(timeOfDay(18), timeOfDay(18), timeOfDay(18)));

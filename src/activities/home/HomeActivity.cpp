@@ -7,6 +7,8 @@
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <Memory.h>
+#include <MemoryBudget.h>
 #include <Serialization.h>
 #include <Utf8.h>
 #include <Xtc.h>
@@ -29,6 +31,7 @@
 #include "CrossPointState.h"
 #include "GlobalActions.h"
 #include "GrimmoryBookSidecar.h"
+#include "KOReaderCredentialStore.h"
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBookProgress.h"
@@ -486,6 +489,11 @@ void buildCarouselCacheKey(const std::vector<RecentBook>& recentBooks, const boo
                            std::string& key, uint64_t& keyHash) {
   key.clear();
   key.reserve(512);
+  // Framebuffer snapshots include both UI pixels and counter-inverted cover
+  // pixels, so a Light Mode snapshot cannot be reused in Dark Mode (or vice
+  // versa).
+  key += SETTINGS.screenInverted ? "dark:1" : "dark:0";
+  key += '\0';
   // The carousel cache stores the bottom icon row too, so menu visibility must
   // be part of the key alongside book covers/progress.
   appendCarouselMenuStateToKey(key, hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
@@ -558,6 +566,10 @@ int getHomeMenuSelectionOffset(const std::vector<RecentBook>& recentBooks) {
 namespace {
 class CarouselCache {
  public:
+  // One frame is 48 KB on current panels. Keep it out of the C3's constrained
+  // internal heap whenever PSRAM is available; the owning buffers are static
+  // because this cache deliberately survives HomeActivity recreation.
+  HeapByteBuffer frameStorage[HomeActivity::kCarouselFrameCount];
   uint8_t* frames[HomeActivity::kCarouselFrameCount] = {};
   int frameBookIdx[HomeActivity::kCarouselFrameCount] = {-1};
   int frameCount = 0;
@@ -574,10 +586,8 @@ class CarouselCache {
 
   void invalidate() {
     for (int i = 0; i < HomeActivity::kCarouselFrameCount; ++i) {
-      if (frames[i]) {
-        free(frames[i]);
-        frames[i] = nullptr;
-      }
+      frameStorage[i].reset();
+      frames[i] = nullptr;
       frameBookIdx[i] = -1;
     }
     frameCount = 0;
@@ -863,6 +873,7 @@ void HomeActivity::onEnter() {
   lastCarouselBookIndex = 0;
   carouselCoverTouchDownIndex = -1;
   carouselCoverTouchDownWasSelected = false;
+  carouselMenuTouchDownIndex = -1;
   minimalMenuOpen = false;
   minimalSuppressInitialFrontRelease = usesMinimalHomeInteraction();
   backPressSeen = false;
@@ -963,6 +974,79 @@ std::string HomeActivity::getCurrentBookPath() const {
   return idx >= 0 ? recentBooks[idx].path : std::string{};
 }
 
+std::string HomeActivity::getCurrentBookTitle() const {
+  const int idx = getHighlightedBookIndex();
+  return idx >= 0 ? recentBooks[idx].title : std::string{};
+}
+
+std::unique_ptr<Activity> HomeActivity::createFrontlightReadingStatsActivity() {
+  const std::string path = APP_STATE.openEpubPath;
+  const bool validEpub = FsHelpers::hasEpubExtension(path) && Storage.exists(path.c_str());
+  std::string title = tr(STR_READING_STATS);
+  float progress = -1.0f;
+  if (validEpub) {
+    const auto recent = std::find_if(recentBooks.begin(), recentBooks.end(),
+                                     [&path](const RecentBook& book) { return book.path == path; });
+    if (recent != recentBooks.end()) {
+      title = recent->title;
+      progress = RecentBookProgress::loadCachedEpubPercent(*recent);
+    } else {
+      const size_t slash = path.find_last_of('/');
+      title = slash == std::string::npos ? path : path.substr(slash + 1);
+    }
+  }
+  const std::string cachePath = validEpub ? Epub::cachePathForFilePath(path, "/.crosspoint") : std::string{};
+  const BookReadingStats bookStats = validEpub ? BookReadingStats::load(cachePath) : BookReadingStats{};
+  const GlobalReadingStats deviceStats = GlobalReadingStats::load();
+  const std::vector<std::string> grimmoryShelves =
+      validEpub ? GrimmoryBookSidecar::load(path).shelves : std::vector<std::string>{};
+  if (GlobalReadingStats::hasSyncedStats()) {
+    return makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, title, cachePath, grimmoryShelves, bookStats,
+                                                progress, false, 0, deviceStats,
+                                                GlobalReadingStats::loadAggregated(deviceStats));
+  }
+  return makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, title, cachePath, grimmoryShelves, bookStats,
+                                              progress, false, 0, deviceStats);
+}
+
+void HomeActivity::onFrontlightPanelClosed() {
+  globalStats = GlobalReadingStats::load();
+  showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
+  allDevicesGlobalStats = showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
+  bookStatsCached = false;
+  updateHighlightedBookContext();
+  requestUpdate();
+}
+
+bool HomeActivity::handleFrontlightPanelResult(const FrontlightPanelResult& result) {
+  if (result.bookPath.empty() || result.action == FrontlightPanelAction::None) return false;
+  if (result.action != FrontlightPanelAction::SyncProgress &&
+      result.action != FrontlightPanelAction::NearbyPositionSync &&
+      result.action != FrontlightPanelAction::SendNearbyBook) {
+    return false;
+  }
+
+  PendingOverlayResume resume;
+  resume.origin = PendingOverlayOrigin::Home;
+  resume.overlay = PendingOverlayType::FrontlightDrawer;
+  resume.selectedIndex = result.state.selectedAction;
+  resume.bookPath = result.bookPath;
+  resume.returnHomeAfterReaderFlow = result.action == FrontlightPanelAction::NearbyPositionSync;
+  if (result.action == FrontlightPanelAction::SyncProgress) {
+    if (KOREADER_STORE.hasCredentials()) APP_STATE.setPendingOverlayResume(resume);
+    return startGlobalSyncProgress();
+  }
+  if (result.action == FrontlightPanelAction::NearbyPositionSync) {
+    activityManager.goToReaderAndRunMenuAction(result.bookPath,
+                                               static_cast<uint8_t>(EpubReaderMenuAction::NEARBY_POSITION_SYNC));
+    APP_STATE.setPendingOverlayResume(std::move(resume));
+    return true;
+  }
+  if (!activityManager.goToNearbyBookSend(result.bookPath, false)) return false;
+  APP_STATE.setPendingOverlayResume(std::move(resume));
+  return true;
+}
+
 void HomeActivity::updateHighlightedBookContext(const bool allowEpubLoad) {
   currentBookStats = BookReadingStats{};
   currentBookProgressPercent = -1.0f;
@@ -1002,6 +1086,7 @@ void HomeActivity::updateHighlightedBookContext(const bool allowEpubLoad) {
 void HomeActivity::onExit() {
   Activity::onExit();
 
+  carouselMenuTouchDownIndex = -1;
   freeCoverBuffer();
   gCarouselCache.invalidate();
   freeCarouselFrames();
@@ -1032,6 +1117,7 @@ bool HomeActivity::storeCoverBuffer() {
     coverBufferSize = 0;
     return false;
   }
+  coverBufferInverted = SETTINGS.screenInverted != 0;
   return true;
 }
 
@@ -1054,6 +1140,18 @@ void HomeActivity::invalidateCoverCache() {
   freeCoverBuffer();
 }
 
+void HomeActivity::invalidatePolarityMismatchedCaches() {
+  const bool darkModeEnabled = SETTINGS.screenInverted != 0;
+  if (coverBufferStored && coverBufferInverted != darkModeEnabled) {
+    invalidateCoverCache();
+  }
+  if (carouselFramesReady && carouselFramesInverted != darkModeEnabled) {
+    freeCarouselFrames();
+    gCarouselCache.invalidate();
+    carouselWarmupPending = true;
+  }
+}
+
 void HomeActivity::freeCarouselFrames() {
   // Instance pointers are aliases into the static cache — do not free here.
   for (int i = 0; i < kCarouselFrameCount; ++i) carouselFrames[i] = nullptr;
@@ -1062,25 +1160,29 @@ void HomeActivity::freeCarouselFrames() {
 
 bool HomeActivity::allocateCarouselFrameSlots(int targetFrameCount) {
   const size_t bufferSize = renderer.getBufferSize();
+  const bool usePsram = psramHeapAvailable();
   int frameCount = 0;
   for (int attemptFrameCount = targetFrameCount; attemptFrameCount >= 1; --attemptFrameCount) {
     bool allocFailed = false;
     for (int i = 0; i < attemptFrameCount; ++i) {
-      gCarouselCache.frames[i] = static_cast<uint8_t*>(malloc(bufferSize));
-      if (!gCarouselCache.frames[i]) {
+      // This is a full framebuffer-sized cache, too large for stack/static
+      // storage. PSRAM keeps the X4 Pro reader-exit path from fragmenting its
+      // internal heap; C3 continues to use the guarded default heap path.
+      auto frame = usePsram ? makePsramByteBufferNoThrow(bufferSize) : makeHeapByteBufferNoThrow(bufferSize);
+      if (!frame) {
         LOG_ERR("HOME", "preRenderCarouselFrames: malloc failed for frame %d while allocating %d frame(s)", i,
                 attemptFrameCount);
         allocFailed = true;
         break;
       }
-      if (!hasHeapForCarouselFrameCache()) {
+      if (!usePsram && !hasHeapForCarouselFrameCache()) {
         LOG_INF("HOME", "carousel: low heap after frame cache alloc (%u free, %u maxAlloc); skipping cache",
                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-        free(gCarouselCache.frames[i]);
-        gCarouselCache.frames[i] = nullptr;
         allocFailed = true;
         break;
       }
+      gCarouselCache.frameStorage[i] = std::move(frame);
+      gCarouselCache.frames[i] = gCarouselCache.frameStorage[i].get();
       gCarouselCache.frameBookIdx[i] = -1;
     }
 
@@ -1090,10 +1192,8 @@ bool HomeActivity::allocateCarouselFrameSlots(int targetFrameCount) {
     }
 
     for (int i = 0; i < attemptFrameCount; ++i) {
-      if (gCarouselCache.frames[i]) {
-        free(gCarouselCache.frames[i]);
-        gCarouselCache.frames[i] = nullptr;
-      }
+      gCarouselCache.frameStorage[i].reset();
+      gCarouselCache.frames[i] = nullptr;
       gCarouselCache.frameBookIdx[i] = -1;
     }
   }
@@ -1104,7 +1204,8 @@ bool HomeActivity::allocateCarouselFrameSlots(int targetFrameCount) {
   }
 
   gCarouselCache.frameCount = frameCount;
-  LOG_INF("HOME", "carousel: frame cache capacity %d/%d", frameCount, targetFrameCount);
+  LOG_INF("HOME", "carousel: frame cache capacity %d/%d (%s)", frameCount, targetFrameCount,
+          usePsram ? "PSRAM" : "internal heap");
   return true;
 }
 
@@ -1333,6 +1434,7 @@ bool HomeActivity::preRenderCarouselFrames(bool showProgressPopup) {
   if (newKey == gCarouselCache.key && gCarouselCache.frameCount > 0) {
     for (int i = 0; i < gCarouselCache.frameCount; ++i) carouselFrames[i] = gCarouselCache.frames[i];
     carouselFramesReady = true;
+    carouselFramesInverted = SETTINGS.screenInverted != 0;
     coverRendered = false;
     coverBufferStored = false;
     return false;
@@ -1383,6 +1485,7 @@ bool HomeActivity::preRenderCarouselFrames(bool showProgressPopup) {
   gCarouselCache.key = newKey;
   gCarouselCache.keyHash = diskCacheValid ? newKeyHash : 0;
   carouselFramesReady = true;
+  carouselFramesInverted = SETTINGS.screenInverted != 0;
   coverRendered = false;
   coverBufferStored = false;
 
@@ -1678,6 +1781,10 @@ void HomeActivity::loop() {
   const bool carouselSwipeStartsInMenu =
       hasCarouselSwipe && containsPoint(LyraCarouselTheme::buttonMenuTouchRect(renderer, carouselMenuItemCount),
                                         carouselSwipeStartX, carouselSwipeStartY);
+  if (hasCarouselSwipe && carouselMenuTouchDownIndex >= 0) {
+    carouselMenuTouchDownIndex = -1;
+    requestUpdate();
+  }
 
   // A touch swipe can also satisfy the generic Back gesture. Keep it in the
   // carousel path so a left-edge swipe cannot open the selected book instead.
@@ -1769,16 +1876,17 @@ void HomeActivity::loop() {
 
     auto handleTouch = [&](const bool activate) {
       int touchedMenuIndex = -1;
-      // Carousel menu icons have no pressed/highlight state. A completed tap
-      // is the only menu interaction that changes selection or opens an item.
+      if (!activate && mappedInput.wasItemTouchedDown(touchedMenuIndex)) {
+        if (touchedMenuIndex < 0 || touchedMenuIndex >= menuItemCount) return false;
+        carouselMenuTouchDownIndex = touchedMenuIndex;
+        requestUpdate();
+        return true;
+      }
       if (activate && mappedInput.wasItemTapped(touchedMenuIndex)) {
         if (touchedMenuIndex < 0 || touchedMenuIndex >= menuItemCount) return false;
-        const int previousSelectorIndex = selectorIndex;
-        selectorIndex = bookCount + touchedMenuIndex;
-        if (selectorIndex != previousSelectorIndex) {
-          invalidateCoverCache();
-        }
-        activateSelectedHomeItem();
+        carouselMenuTouchDownIndex = -1;
+        const auto menuItems = buildHomeMenuItems(hasOpdsServers, hasReadingStats, hasBookmarks, hasClippings);
+        activateHomeMenuAction(menuItems[touchedMenuIndex].action);
         return true;
       }
 
@@ -1821,6 +1929,13 @@ void HomeActivity::loop() {
       return;
     }
     if (!hasCarouselSwipe && handleTouch(/*activate=*/true)) {
+      return;
+    }
+    // A release outside the icon strip (including a cancelled tap) must clear
+    // the transient touch highlight without changing carousel selection.
+    if (!hasCarouselSwipe && carouselMenuTouchDownIndex >= 0 && mappedInput.wasScreenTouchReleased()) {
+      carouselMenuTouchDownIndex = -1;
+      requestUpdate();
       return;
     }
 
@@ -1984,7 +2099,7 @@ bool HomeActivity::handleShortcutAction(const CrossPointSettings::SHORT_PWRBTN a
         if (selectedAction == CrossPointSettings::SHORT_PWRBTN::FORCE_REFRESH) {
           // OptionPopup has already dismissed itself. Repaint Home before flushing
           // so the full refresh cannot preserve the popup in the panel image.
-          initialFullRefresh = true;
+          initialRefreshMode = HalDisplay::FULL_REFRESH;
           requestUpdate();
           return;
         }
@@ -2002,13 +2117,14 @@ void HomeActivity::render(RenderLock&&) {
     return;
   }
 
+  invalidatePolarityMismatchedCaches();
+
   const auto& metrics = UITheme::getInstance().getMetrics();
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
   const auto displayHomeBuffer = [this] {
-    const auto refreshMode = initialFullRefresh ? HalDisplay::FULL_REFRESH : HalDisplay::FAST_REFRESH;
-    initialFullRefresh = false;
-    renderer.displayBuffer(refreshMode);
+    renderer.displayBuffer(initialRefreshMode);
+    initialRefreshMode = HalDisplay::FAST_REFRESH;
   };
 
   if (usesMinimalHomeInteraction()) {
@@ -2099,11 +2215,13 @@ void HomeActivity::render(RenderLock&&) {
         static_cast<const LyraCarouselTheme&>(GUI).registerButtonMenuTouchTargets(renderer,
                                                                                   static_cast<int>(menuItems.size()));
       }
-      if (!inCarouselRow) {
-        if (static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) ==
-            CrossPointSettings::UI_THEME::LYRA_CAROUSEL) {
+      if (static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL) {
+        const int menuHighlightIndex = mappedInput.hasTouchHardware()
+                                           ? carouselMenuTouchDownIndex
+                                           : (inCarouselRow ? -1 : selectorIndex - recentBooks.size());
+        if (menuHighlightIndex >= 0) {
           static_cast<const LyraCarouselTheme&>(GUI).drawButtonMenuSelectionOverlay(
-              renderer, static_cast<int>(menuItems.size()), selectorIndex - recentBooks.size(),
+              renderer, static_cast<int>(menuItems.size()), menuHighlightIndex,
               [&menuItems](int index) { return menuItems[index].label; },
               [&menuItems](int index) { return menuItems[index].icon; });
         }
@@ -2162,14 +2280,16 @@ void HomeActivity::render(RenderLock&&) {
   const int menuEndY = pageHeight - metrics.buttonHintsHeight;
   const int menuHeight = std::max(0, menuEndY - menuStartY);
 
+  const bool isCarouselTheme =
+      static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
+  const int menuSelectedIndex = isCarouselTheme && mappedInput.hasTouchHardware()
+                                    ? carouselMenuTouchDownIndex
+                                    : selectorIndex - getHomeMenuSelectionOffset(recentBooks);
   GUI.drawButtonMenu(
-      renderer, Rect{0, menuStartY, pageWidth, menuHeight}, static_cast<int>(menuItems.size()),
-      selectorIndex - getHomeMenuSelectionOffset(recentBooks),
+      renderer, Rect{0, menuStartY, pageWidth, menuHeight}, static_cast<int>(menuItems.size()), menuSelectedIndex,
       [&menuItems](int index) { return menuItems[index].label; },
       [&menuItems](int index) { return menuItems[index].icon; });
 
-  const bool isCarouselTheme =
-      static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
   const char* readLabel = recentBooks.empty() ? "" : tr(STR_READ);
   const auto labels = isCarouselTheme
                           ? mappedInput.mapLabels(readLabel, tr(STR_SELECT), tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT))
@@ -2201,6 +2321,10 @@ void HomeActivity::render(RenderLock&&) {
 }
 
 void HomeActivity::renderCarouselFrame(int bookIdx, int slotIdx) {
+  if (slotIdx < 0 || slotIdx >= kCarouselFrameCount) {
+    LOG_ERR("HOME", "carousel: invalid frame slot %d", slotIdx);
+    return;
+  }
   uint8_t* frameBuffer = renderer.getFrameBuffer();
   if (!frameBuffer || !gCarouselCache.frames[slotIdx]) return;
   renderCarouselFrameToCurrentBuffer(bookIdx, nullptr, nullptr, nullptr);
@@ -2218,8 +2342,14 @@ void HomeActivity::updateSlidingWindowCache(int centerIdx, int bookCount) {
 }
 
 void HomeActivity::onSelectBook(const std::string& path) {
-  gCarouselCache.invalidate();
-  freeCarouselFrames();
+  // renderCarouselFrame() uses the same static cache on the render task. Hold
+  // its lock while invalidating so a book selection cannot free a destination
+  // buffer midway through the snapshot copy.
+  {
+    RenderLock lock;
+    gCarouselCache.invalidate();
+    freeCarouselFrames();
+  }
   if (Storage.exists(CAROUSEL_CACHE_TMP_PATH)) {
     Storage.remove(CAROUSEL_CACHE_TMP_PATH);
   }

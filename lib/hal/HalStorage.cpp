@@ -171,6 +171,14 @@ bool HalStorage::disconnectUsbDriveHost() {
 #endif
 }
 
+bool HalStorage::usbDriveHostSuspended() const {
+#if FREEINK_CAP_USB_MSC
+  return usbDriveContext && usbDriveContext->massStorage.hostSuspended();
+#else
+  return false;
+#endif
+}
+
 void HalStorage::endUsbDrive() {
 #if FREEINK_CAP_USB_MSC
   if (usbDriveContext) usbDriveContext->massStorage.end();
@@ -214,6 +222,11 @@ class HalStorage::StorageLock {
 #define HAL_STORAGE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;               \
   return SDCard.method(__VA_ARGS__);
+
+void HalStorage::shutdown() {
+  StorageLock lock;
+  SDCard.shutdown();
+}
 
 uint64_t HalStorage::totalBytes() const { return SDCard.sdTotalBytes(); }
 

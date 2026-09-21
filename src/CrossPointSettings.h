@@ -68,6 +68,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PROGRESS_BAR_THICK = 2,
     STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT
   };
+  enum BOOK_PERCENTAGE_FORMAT {
+    BOOK_PERCENTAGE_WHOLE = 0,
+    BOOK_PERCENTAGE_ONE_DECIMAL = 1,
+    BOOK_PERCENTAGE_TWO_DECIMALS = 2,
+    BOOK_PERCENTAGE_FORMAT_COUNT
+  };
   enum STATUS_BAR_TITLE { BOOK_TITLE = 0, CHAPTER_TITLE = 1, HIDE_TITLE = 2, STATUS_BAR_TITLE_COUNT };
   enum STATUS_BAR_TIME_LEFT {
     TIME_LEFT_HIDE = 0,
@@ -228,7 +234,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     FORCE_REFRESH = 3,
     TOGGLE_FONT = 4,
     TOGGLE_GUIDE_DOTS = 5,
-    TOGGLE_BIONIC_READING = 6,
+    TOGGLE_FOCUS_READING = 6,
     TOGGLE_BOOKMARK = 7,
     SYNC_PROGRESS = 8,
     MARK_FINISHED = 9,
@@ -279,7 +285,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     CHORD_FORCE_REFRESH = 10,
     CHORD_TOGGLE_FONT = 11,
     CHORD_TOGGLE_GUIDE_DOTS = 12,
-    CHORD_TOGGLE_BIONIC_READING = 13,
+    CHORD_TOGGLE_FOCUS_READING = 13,
     CHORD_CYCLE_PAGE_TURN = 14,
     CHORD_SYNC_PROGRESS = 15,
     CHORD_FILE_TRANSFER = 16,
@@ -365,7 +371,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     LONG_MENU_SLEEP = 1,
     LONG_MENU_CHANGE_FONT = 2,
     LONG_MENU_TOGGLE_GUIDE_DOTS = 3,
-    LONG_MENU_TOGGLE_BIONIC = 4,
+    LONG_MENU_TOGGLE_FOCUS = 4,
     LONG_MENU_TOGGLE_BOOKMARK = 5,
     LONG_MENU_REFRESH_SCREEN = 6,
     LONG_MENU_SYNC_PROGRESS = 7,
@@ -411,7 +417,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Sleep screen settings
   uint8_t sleepScreen = DARK;
   // Night mode: inverted output polarity, applied to every activity per render
-  // by ActivityManager. Sleep screens retain normal polarity.
+  // by ActivityManager. Quick Resume preserves it; other sleep screens remain normal.
   uint8_t screenInverted = 0;
   // Sleep screen cover mode settings
   uint8_t sleepScreenCoverMode = FIT;
@@ -421,6 +427,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t statusBar = FULL;
   uint8_t statusBarChapterPageCount = 1;
   uint8_t statusBarBookProgressPercentage = 1;
+  uint8_t statusBarBookPercentageFormat = BOOK_PERCENTAGE_WHOLE;
   uint8_t stablePageNumbers = 0;
   uint8_t statusBarProgressBar = HIDE_PROGRESS;
   uint8_t statusBarProgressBarThickness = PROGRESS_BAR_NORMAL;
@@ -450,17 +457,19 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t extraParagraphSpacing = 1;
   uint8_t forceParagraphIndents = 0;
   uint8_t textAntiAliasing = 1;
-  // Legacy per-book night-mode state. Kept for existing reader-setting files;
-  // renderer output now stays normal and global display inversion owns Night Mode.
-  uint8_t readerDarkMode = 0;
   // Touch screen reader zones/gestures on boards with a touch controller.
   uint8_t touchReaderControls = TOUCH_READER_ON;
   // Page-turn gestures remain independently configurable while touch reader controls stay enabled.
   uint8_t pageTurnGesture = TAP_AND_SWIPE;
+  uint8_t previousPageGesture = TAP_AND_SWIPE;
+  uint8_t customBootscreenEnabled = 1;
+  uint8_t tapToHideStatusBar = 1;
   // Disables all touchscreen input while a reader is active. Reader menus temporarily override this.
   uint8_t disableReaderTouchscreen = 0;
   // Available only on multi-touch hardware; defaults on for pinch font resizing.
   uint8_t pinchFontResizeEnabled = 1;
+  // Two-finger twist rotates the reader screen. Multi-touch hardware only.
+  uint8_t twoFingerRotationEnabled = 1;
   // Configurable two-finger swipes. A non-empty action may be assigned to one direction only.
   uint8_t twoFingerSwipeUp = TWO_FINGER_SWIPE_NOT_SET;
   uint8_t twoFingerSwipeDown = TWO_FINGER_SWIPE_NOT_SET;
@@ -562,7 +571,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // EPUB section indexing policy. The current chapter keeps its active build.
   uint8_t indexingMethod = INDEXING_FULL_SECTION;
   // Focus Reading - emphasizes the first part of words with bold
-  uint8_t bionicReadingEnabled = 0;
+  uint8_t focusReadingEnabled = 0;
   // Guide Dots - places a middle dot between words to guide the eye
   uint8_t guideReadingEnabled = 0;
   // Per-book EPUB render mode runtime value. This is intentionally not saved as a global setting.
@@ -618,6 +627,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint16_t frontlightScheduleEnd = 0xFFFF;
   // Language setting (Language enum index, default 0 = EN)
   uint8_t language = 0;
+  // Enabled keyboard layouts. Zero derives a default from the UI language;
+  // non-zero bits follow KeyboardLayoutSet::ALL table order.
+  uint16_t keyboardLayouts = 0;
   // Custom KOReader sync device display name. Empty means use the hardware default.
   char deviceName[21] = "";
   // Quick Resume: keep current content visible with moon icon instead of showing a static sleep screen.
@@ -642,8 +654,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t LINE_HEIGHT_PERCENT_STEP = 1;
   static constexpr uint8_t MIN_SCREEN_MARGIN = 5;
   static constexpr uint8_t MAX_SCREEN_MARGIN = 150;
-  static constexpr uint8_t SCREEN_MARGIN_SMALL_STEP = 5;
-  static constexpr uint8_t SCREEN_MARGIN_LARGE_STEP = 10;
+  static constexpr uint8_t SCREEN_MARGIN_SMALL_STEP = 1;
+  static constexpr uint8_t SCREEN_MARGIN_LARGE_STEP = 5;
   static constexpr uint8_t MAX_WORD_SPACING = 4;
   static constexpr uint16_t DEFAULT_READING_IDLE_TIME_THRESHOLD_SECONDS = 5 * 60;
   static constexpr uint16_t MIN_READING_IDLE_TIME_THRESHOLD_SECONDS = 30;
@@ -702,7 +714,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   bool loadFromFile();
   static const char* getFilePath() { return "/.crosspoint/crossink-settings.json"; }
   void toJson(JsonDocument& doc) const;
-  bool fromJson(JsonVariantConst doc);
+  bool fromJson(JsonVariantConst doc, bool importingCrossPoint = false);
 
   struct StatusBarSpec {
     bool showChapterPageCount = false;

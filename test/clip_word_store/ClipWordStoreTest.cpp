@@ -2,13 +2,16 @@
 
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "ClippingStore.h"
 #include "Epub/Epub/ReaderRenderSpec.h"
 #include "activities/reader/ClipSelectionPaging.h"
+#include "activities/reader/FocusReadingText.h"
 #include "activities/reader/WordRef.h"
 #include "clippings/ClipTextBuilder.h"
 #include "clippings/ClippingHighlightGeometry.h"
+#include "clippings/ClippingMatchTracker.h"
 #include "clippings/ClippingTextMatcher.h"
 
 TEST(ClipWordStore, StoresNullTerminatedUtf8TextWithStableOffsets) {
@@ -104,7 +107,7 @@ TEST(ClipTextBuilder, JoinsInsertedHyphenAcrossParagraphBoundary) {
   store.words.push_back(suffix);
 
   const uint16_t order[] = {0, 1};
-  const ClippingResult result = ClipTextBuilder::build(store, order, 0, 1, 2, 0, 2);
+  const ClippingResult result = ClipTextBuilder::build(store, order, 0, 1, 0, 2);
 
   EXPECT_EQ(result.text, "hyphenated");
 }
@@ -135,9 +138,70 @@ TEST(ClipTextBuilder, AppliesDictionaryFragmentBoundsToTheirOwnPages) {
 
   const uint16_t order[] = {0, 1, 2};
   const ClipTextBuilder::SelectionBounds bounds{0, 0, 4, 1, 0, 1};
-  const ClippingResult result = ClipTextBuilder::build(store, order, 0, 2, 3, 0, 2, &bounds);
+  const ClippingResult result = ClipTextBuilder::build(store, order, 0, 2, 0, 2, &bounds);
 
   EXPECT_EQ(result.text, "t middle f");
+}
+
+TEST(ClipTextBuilder, KeepsVerticalTableSelectionsInTheirColumn) {
+  ClipWordStore store;
+  constexpr uint16_t leftColumn = 8;
+  constexpr uint16_t rightColumn = 9;
+  const char* texts[] = {"left-top", "right-top", "left-bottom", "right-bottom"};
+  const uint16_t columns[] = {leftColumn, rightColumn, leftColumn, rightColumn};
+  const int xs[] = {0, 100, 0, 100};
+  const int ys[] = {0, 0, 20, 20};
+  for (uint16_t i = 0; i < 4; ++i) {
+    WordRef word;
+    word.pageWordIndex = i;
+    word.tableSelection = columns[i];
+    word.x = xs[i];
+    word.y = ys[i];
+    word.w = 20;
+    word.h = 10;
+    ASSERT_TRUE(store.appendText(word, texts[i]));
+    store.words.push_back(word);
+  }
+
+  const uint16_t order[] = {0, 1, 2, 3};
+  const ClippingResult result = ClipTextBuilder::build(store, order, 1, 3, 0, 1, nullptr, rightColumn);
+
+  EXPECT_EQ(result.text, "right-top\nright-bottom");
+  EXPECT_EQ(result.wordCount, 2);
+  EXPECT_EQ(result.startPageWordIndex, 1);
+  EXPECT_EQ(result.endPageWordIndex, 3);
+  EXPECT_EQ(result.tableSelection, rightColumn);
+}
+
+TEST(ClipTextBuilder, RetainsSelectionMetadata) {
+  ClipWordStore store;
+  WordRef first;
+  first.pageIdx = 1;
+  first.pageWordIndex = 2;
+  first.tableSelection = 7;
+  ASSERT_TRUE(store.appendText(first, "first"));
+  store.words.push_back(first);
+
+  WordRef last;
+  last.pageIdx = 3;
+  last.pageWordIndex = 5;
+  last.tableSelection = 7;
+  last.x = 10;
+  ASSERT_TRUE(store.appendText(last, "last"));
+  store.words.push_back(last);
+
+  const uint16_t order[] = {0, 1};
+  const ClippingResult result = ClipTextBuilder::build(store, order, 0, 1, 10, 8, nullptr, 7);
+
+  EXPECT_EQ(result.text, "first last");
+  EXPECT_EQ(result.sectionPage, 11);
+  EXPECT_EQ(result.endSectionPage, 13);
+  EXPECT_EQ(result.sectionPageCount, 8);
+  EXPECT_EQ(result.startPageWordIndex, 2);
+  EXPECT_EQ(result.endPageWordIndex, 5);
+  EXPECT_EQ(result.paragraphIndex, UINT16_MAX);
+  EXPECT_EQ(result.tableSelection, 7);
+  EXPECT_EQ(result.wordCount, 2);
 }
 
 TEST(ClippingTextMatcher, MatchesLayoutInsertedHyphenFragmentsAsOneToken) {
@@ -189,6 +253,80 @@ TEST(ClippingHighlightGeometry, DoesNotBridgeDifferentLinesOrUnselectedWords) {
   EXPECT_FALSE(ClippingHighlightGeometry::gapBetweenAdjacentWords(first, {14, 140, 200, 10, 20}, gap));
 }
 
+TEST(ClippingHighlightGeometry, KeepsTextFallbackInTheMatchedTableColumn) {
+  constexpr uint16_t rightColumn = 9;
+  EXPECT_TRUE(ClippingHighlightGeometry::matchesTableSelection(rightColumn, rightColumn));
+  EXPECT_FALSE(ClippingHighlightGeometry::matchesTableSelection(rightColumn, 8));
+  EXPECT_TRUE(ClippingHighlightGeometry::matchesTableSelection(UINT16_MAX, 8));
+  EXPECT_TRUE(ClippingHighlightGeometry::isTableColumnCandidate(rightColumn));
+  EXPECT_FALSE(ClippingHighlightGeometry::isTableColumnCandidate(UINT16_MAX));
+  EXPECT_TRUE(ClippingHighlightGeometry::matchesTableColumn(rightColumn, 17, 8));
+  EXPECT_FALSE(ClippingHighlightGeometry::matchesTableColumn(rightColumn, 8, 8));
+}
+
+TEST(FocusReadingText, DrawsClippingPrefixWithThePrewarmedBoldStyle) {
+  struct Run {
+    int x;
+    std::string text;
+    EpdFontFamily::Style style;
+  };
+  std::vector<Run> runs;
+
+  ASSERT_TRUE(FocusReadingText::drawSplitRuns(
+      "reader", 6, 2, 100, 18, EpdFontFamily::REGULAR, false,
+      [&runs](const int x, const char* text, const EpdFontFamily::Style style) { runs.push_back({x, text, style}); }));
+
+  ASSERT_EQ(runs.size(), 2U);
+  EXPECT_EQ(runs[0].x, 100);
+  EXPECT_EQ(runs[0].text, "re");
+  EXPECT_EQ(runs[0].style, EpdFontFamily::BOLD);
+  EXPECT_EQ(runs[1].x, 118);
+  EXPECT_EQ(runs[1].text, "ader");
+  EXPECT_EQ(runs[1].style, EpdFontFamily::REGULAR);
+}
+
+TEST(FocusReadingText, DrawsTheRegularSuffixFirstForRtlClippings) {
+  struct Run {
+    int x;
+    std::string text;
+    EpdFontFamily::Style style;
+  };
+  std::vector<Run> runs;
+
+  ASSERT_TRUE(FocusReadingText::drawSplitRuns(
+      "reader", 6, 2, 100, 18, EpdFontFamily::REGULAR, true,
+      [&runs](const int x, const char* text, const EpdFontFamily::Style style) { runs.push_back({x, text, style}); }));
+
+  ASSERT_EQ(runs.size(), 2U);
+  EXPECT_EQ(runs[0].x, 100);
+  EXPECT_EQ(runs[0].text, "ader");
+  EXPECT_EQ(runs[0].style, EpdFontFamily::REGULAR);
+  EXPECT_EQ(runs[1].x, 118);
+  EXPECT_EQ(runs[1].text, "re");
+  EXPECT_EQ(runs[1].style, EpdFontFamily::BOLD);
+}
+
+TEST(FocusReadingText, PreservesAnEndBoundaryAsABoldRun) {
+  struct Run {
+    int x;
+    std::string text;
+    EpdFontFamily::Style style;
+  };
+  std::vector<Run> runs;
+
+  ASSERT_TRUE(FocusReadingText::drawSplitRuns(
+      "reader", 6, 6, 100, 18, EpdFontFamily::REGULAR, false,
+      [&runs](const int x, const char* text, const EpdFontFamily::Style style) { runs.push_back({x, text, style}); }));
+
+  ASSERT_EQ(runs.size(), 2U);
+  EXPECT_EQ(runs[0].x, 100);
+  EXPECT_EQ(runs[0].text, "reader");
+  EXPECT_EQ(runs[0].style, EpdFontFamily::BOLD);
+  EXPECT_EQ(runs[1].x, 118);
+  EXPECT_EQ(runs[1].text, "");
+  EXPECT_EQ(runs[1].style, EpdFontFamily::REGULAR);
+}
+
 TEST(ClippingTextMatcher, RejectsAuthoredHyphensAndMismatchedInsertedSuffixes) {
   constexpr char token[] = "correctly";
   constexpr char authoredHyphenToken[] = "wellknown";
@@ -210,19 +348,116 @@ TEST(ClippingLayout, RejectsStoredRangeWhenFontChangesWithoutChangingPageCount) 
 
   Clipping clipping;
   clipping.pageCount = 20;
-  clipping.layoutSignature = readerRenderSpecSignature(original);
+  clipping.layoutSignature = clippingWordLayoutSignature(readerRenderSpecSignature(original));
 
-  EXPECT_TRUE(clippingStoredRangeMatchesLayout(clipping, 20, readerRenderSpecSignature(original)));
-  EXPECT_FALSE(clippingStoredRangeMatchesLayout(clipping, 20, readerRenderSpecSignature(changed)));
+  EXPECT_TRUE(
+      clippingStoredRangeMatchesLayout(clipping, 20, clippingWordLayoutSignature(readerRenderSpecSignature(original))));
+  EXPECT_FALSE(
+      clippingStoredRangeMatchesLayout(clipping, 20, clippingWordLayoutSignature(readerRenderSpecSignature(changed))));
 }
 
-TEST(ClippingLayout, PreservesLegacyFastPathUntilRelayout) {
+TEST(ClippingLayout, RejectsUnsignedLegacyRangesAndUsesSavedTextInstead) {
   Clipping clipping;
   clipping.pageCount = 20;
   clipping.layoutSignature = 0;
 
   ReaderRenderSpec current;
   current.fontId = 12;
-  EXPECT_TRUE(clippingStoredRangeMatchesLayout(clipping, 20, readerRenderSpecSignature(current)));
+  EXPECT_FALSE(clippingStoredRangeMatchesLayout(clipping, 20, readerRenderSpecSignature(current)));
   EXPECT_FALSE(clippingStoredRangeMatchesLayout(clipping, 21, readerRenderSpecSignature(current)));
+}
+
+TEST(ClippingLayout, ChangesStoredRangeSignatureWhenWordTraversalChanges) {
+  ReaderRenderSpec current;
+  current.fontId = 12;
+  current.viewportWidth = 760;
+  current.viewportHeight = 430;
+
+  const uint32_t readerSignature = readerRenderSpecSignature(current);
+  const uint32_t clippingSignature = clippingWordLayoutSignature(readerSignature);
+  EXPECT_NE(clippingSignature, readerSignature);
+
+  Clipping clipping;
+  clipping.pageCount = 20;
+  clipping.layoutSignature = readerSignature;
+  EXPECT_FALSE(clippingStoredRangeMatchesLayout(clipping, 20, clippingSignature));
+  EXPECT_TRUE(clippingUsesLegacyWordLayout(clipping, 20, readerSignature));
+  EXPECT_FALSE(clippingUsesLegacyWordLayout(clipping, 21, readerSignature));
+}
+
+TEST(ClippingLayout, CachesLegacyBoundaryRangesWithoutAHeapAllocation) {
+  Clipping clipping;
+  clipping.startPage = 2;
+  clipping.endPage = 4;
+  clipping.pageCount = 10;
+  clipping.layoutSignature = 123;
+
+  EXPECT_EQ(sizeof(Clipping), 84U);
+  EXPECT_FALSE(clippingCachedRangeReadyOnPage(clipping, 2));
+  EXPECT_TRUE(clippingCachedRangeReadyOnPage(clipping, 3));
+  EXPECT_FALSE(clippingCachedRangeReadyOnPage(clipping, 4));
+
+  EXPECT_TRUE(cacheClippingResolvedLayoutRange(clipping, 2, 7, 12, 456));
+  EXPECT_EQ(clipping.startWordIndex, 7);
+  EXPECT_EQ(clipping.layoutSignature, 123U);
+  EXPECT_TRUE(clippingCachedRangeReadyOnPage(clipping, 2));
+  EXPECT_FALSE(clippingCachedRangeReadyOnPage(clipping, 4));
+
+  EXPECT_TRUE(cacheClippingResolvedLayoutRange(clipping, 4, 1, 9, 456));
+  EXPECT_EQ(clipping.endWordIndex, 9);
+  EXPECT_EQ(clipping.layoutSignature, 456U);
+  EXPECT_TRUE(clippingCachedRangeReadyOnPage(clipping, 4));
+}
+
+TEST(ClippingLayout, CompletesSinglePageMigrationInOneMatch) {
+  Clipping clipping;
+  clipping.startPage = 3;
+  clipping.endPage = 3;
+  clipping.pageCount = 10;
+  clipping.layoutSignature = 123;
+
+  EXPECT_TRUE(cacheClippingResolvedLayoutRange(clipping, 3, 4, 8, 456));
+  EXPECT_EQ(clipping.startWordIndex, 4);
+  EXPECT_EQ(clipping.endWordIndex, 8);
+  EXPECT_EQ(clipping.layoutSignature, 456U);
+  EXPECT_EQ(clipping.resolvedLayoutBoundaries, CLIPPING_LAYOUT_BOUNDARIES_RESOLVED);
+}
+
+TEST(ClippingMatchTracker, RejectsRepeatedShortTextAtDifferentWordRanges) {
+  ClippingMatchTracker matches;
+
+  EXPECT_TRUE(matches.record(2, 3));
+  EXPECT_TRUE(matches.unique());
+  EXPECT_FALSE(matches.record(11, 12));
+  EXPECT_TRUE(matches.found());
+  EXPECT_FALSE(matches.unique());
+  EXPECT_EQ(matches.startWord(), 2);
+  EXPECT_EQ(matches.endWord(), 3);
+}
+
+TEST(ClippingMatchTracker, TreatsDuplicateCandidatesForTheSameRangeAsUnique) {
+  ClippingMatchTracker matches;
+
+  EXPECT_TRUE(matches.record(4, 6));
+  EXPECT_FALSE(matches.record(4, 6));
+  EXPECT_TRUE(matches.unique());
+}
+
+TEST(ClippingTextMatcher, RejectsCoincidentalShortPageBoundaryRuns) {
+  // Issue #720: a page ends in "and", matching only the start of a longer clipping.
+  EXPECT_FALSE(ClippingTextMatcher::isReliableRun(0, false, 1, 3));
+  EXPECT_FALSE(ClippingTextMatcher::isReliableRun(0, false, 2, 3));
+  // The inverse coincidence at the top of a page must not match a clipping tail.
+  EXPECT_FALSE(ClippingTextMatcher::isReliableRun(5, true, 1, 3));
+  EXPECT_FALSE(ClippingTextMatcher::isReliableRun(4, true, 2, 3));
+  EXPECT_FALSE(ClippingTextMatcher::isReliableRun(2, false, 1, 3));
+}
+
+TEST(ClippingTextMatcher, PreservesCompleteShortClippingsAndLongerRelayoutRuns) {
+  EXPECT_TRUE(ClippingTextMatcher::isReliableRun(0, true, 1, 1));
+  EXPECT_TRUE(ClippingTextMatcher::isReliableRun(0, true, 2, 2));
+  EXPECT_TRUE(ClippingTextMatcher::isReliableRun(0, false, 3, 3));
+  EXPECT_TRUE(ClippingTextMatcher::isReliableRun(4, true, 3, 3));
+  EXPECT_TRUE(ClippingTextMatcher::isReliableRun(4, false, 3, 3));
+  EXPECT_FALSE(ClippingTextMatcher::isReliableRun(0, false, 0, 3));
 }
