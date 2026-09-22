@@ -836,6 +836,7 @@ object with optional fields.
   "grimmoryBookId": 1234,
   "remotePageCount": 589,
   "initialProgressPulled": true,
+  "lastImportedSessionId": 5821,
   "shelves": ["Fantasy", "To Read"],
   "pendingSessions": [
     {
@@ -871,6 +872,15 @@ object with optional fields.
   retries; once `true` it never triggers again for that book, since
   CrossInk's own session/progress pushes become the source of truth after
   the first pairing.
+- `lastImportedSessionId`: absent/`0` until `GrimmorySyncEngine` has imported
+  at least one remote reading session (from Grimmory's own web/native
+  reader, or another KOReader-sync client) into this device's local
+  `BookReadingStats`/`GlobalReadingStats`. Holds the largest server-side
+  reading-session ID already imported, so a later sync only imports sessions
+  newer than this instead of re-adding the same reading time every run. `0`
+  means "never imported," including sidecars written before this field
+  existed, so a book matched in an earlier sync still gets its full remote
+  session history imported once.
 - `shelves`: shelf names the matched book currently belongs to on the
   server. Read-only from the firmware's perspective — refreshed only by
   running "Sync with Grimmory"; never written to by anything else.

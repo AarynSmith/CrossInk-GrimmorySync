@@ -2,6 +2,8 @@
 
 #include <HalClock.h>
 
+#include <ctime>
+
 #include "CrossPointSettings.h"
 
 namespace {
@@ -23,6 +25,34 @@ void setBit(std::array<uint8_t, READING_HISTORY_BYTES>& bits, const size_t bitIn
 }
 
 void clearBits(std::array<uint8_t, READING_HISTORY_BYTES>& bits) { bits.fill(0); }
+
+// Shared by getCurrentLocalReadingStatsDateTime and
+// readingStatsDateTimeFromUtcEpoch: applies SETTINGS.clockUtcOffsetQ to a
+// ReadingStatsDateTime that currently holds raw UTC fields, normalizing the
+// date if the offset crosses a day boundary, and validates the result.
+bool applyLocalUtcOffsetAndNormalize(ReadingStatsDateTime& dateTime) {
+  if (!dateTime.isValid()) {
+    dateTime = {};
+    return false;
+  }
+
+  const int offsetQuarterHours = static_cast<int>(SETTINGS.clockUtcOffsetQ) - 48;
+  const int offsetMinutes = offsetQuarterHours * 15;
+  int totalMinutes = static_cast<int>(dateTime.hour) * 60 + static_cast<int>(dateTime.minute) + offsetMinutes;
+
+  while (totalMinutes < 0) {
+    addDaysToReadingStatsDate(dateTime.date, -1);
+    totalMinutes += 24 * 60;
+  }
+  while (totalMinutes >= 24 * 60) {
+    addDaysToReadingStatsDate(dateTime.date, 1);
+    totalMinutes -= 24 * 60;
+  }
+
+  dateTime.hour = static_cast<uint8_t>(totalMinutes / 60);
+  dateTime.minute = static_cast<uint8_t>(totalMinutes % 60);
+  return dateTime.isValid();
+}
 
 void shiftHistoryOlder(std::array<uint8_t, READING_HISTORY_BYTES>& bits, const size_t shiftDays) {
   if (shiftDays == 0) {
@@ -243,27 +273,20 @@ bool getCurrentLocalReadingStatsDateTime(ReadingStatsDateTime& outDateTime) {
   outDateTime.hour = hour;
   outDateTime.minute = minute;
   outDateTime.second = 0;
-  if (!outDateTime.isValid()) {
-    outDateTime = {};
-    return false;
-  }
+  return applyLocalUtcOffsetAndNormalize(outDateTime);
+}
 
-  const int offsetQuarterHours = static_cast<int>(SETTINGS.clockUtcOffsetQ) - 48;
-  const int offsetMinutes = offsetQuarterHours * 15;
-  int totalMinutes = static_cast<int>(outDateTime.hour) * 60 + static_cast<int>(outDateTime.minute) + offsetMinutes;
+bool readingStatsDateTimeFromUtcEpoch(const int64_t epochSeconds, ReadingStatsDateTime& outDateTime) {
+  const time_t t = static_cast<time_t>(epochSeconds);
+  struct tm tmVal{};
+  gmtime_r(&t, &tmVal);
 
-  while (totalMinutes < 0) {
-    addDaysToReadingStatsDate(outDateTime.date, -1);
-    totalMinutes += 24 * 60;
-  }
-  while (totalMinutes >= 24 * 60) {
-    addDaysToReadingStatsDate(outDateTime.date, 1);
-    totalMinutes -= 24 * 60;
-  }
-
-  outDateTime.hour = static_cast<uint8_t>(totalMinutes / 60);
-  outDateTime.minute = static_cast<uint8_t>(totalMinutes % 60);
-  return outDateTime.isValid();
+  outDateTime.date = {static_cast<uint16_t>(tmVal.tm_year + 1900), static_cast<uint8_t>(tmVal.tm_mon + 1),
+                      static_cast<uint8_t>(tmVal.tm_mday)};
+  outDateTime.hour = static_cast<uint8_t>(tmVal.tm_hour);
+  outDateTime.minute = static_cast<uint8_t>(tmVal.tm_min);
+  outDateTime.second = static_cast<uint8_t>(tmVal.tm_sec);
+  return applyLocalUtcOffsetAndNormalize(outDateTime);
 }
 
 uint16_t readingSpanDaysInclusive(const ReadingStatsDate& start, const ReadingStatsDate& end) {

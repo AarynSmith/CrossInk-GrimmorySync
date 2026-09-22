@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,11 @@ struct GrimmorySyncSummary {
   // progress, not just its separate "KOReader Progress" field.
   int progressPushed = 0;
   int progressPushFailed = 0;
+  // Remote reading sessions imported into local reading stats this run (see
+  // GrimmorySyncEngine::importRemoteSessions and runSync's onImportedSession
+  // parameter). Only ever nonzero when GrimmoryCredentialStore::
+  // getSyncStatsEnabled() is on, same toggle that gates the push direction.
+  int remoteSessionsImported = 0;
 
   // Populated only when runSync() was called with resolveSingleBookProgress=true
   // (the "Sync to Grimmory" reader hotkey's single-book path). See
@@ -66,7 +72,19 @@ class GrimmorySyncEngine {
   // GrimmoryCredentialStore::getSyncBehavior() — see
   // GrimmorySyncSummary::singleBookProgressOutcome for the result. Reuses
   // this call's own login/session, so it costs no extra TLS handshake.
-  static GrimmorySyncSummary runSync(const std::vector<std::string>& bookPaths, bool resolveSingleBookProgress = false);
+  // `onImportedSession`: invoked once per remote reading session imported
+  // from Grimmory (see GrimmoryRemoteReadingSession) that this device's
+  // local reading stats haven't already counted, so the caller can fold it
+  // into BookReadingStats/GlobalReadingStats. This library intentionally has
+  // no dependency on those app-level types (same reasoning as the
+  // RecentBooksStore note above), so the caller owns all stats policy;
+  // runSync itself only fetches, diffs against each book's
+  // lastImportedSessionId watermark, and advances that watermark. Left as a
+  // no-op by default so callers that don't sync stats need not pass one.
+  static GrimmorySyncSummary runSync(
+      const std::vector<std::string>& bookPaths, bool resolveSingleBookProgress = false,
+      const std::function<void(const std::string& bookPath, const GrimmoryRemoteReadingSession&)>& onImportedSession =
+          nullptr);
 
   // Applies the user's explicit choice after a runSync() call returned
   // ASK_REQUIRED for bookPath (GrimmorySyncActivity's single-book

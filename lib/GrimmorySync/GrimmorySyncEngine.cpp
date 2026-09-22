@@ -554,8 +554,8 @@ void resolveBookMatches(GrimmoryApiSession& apiSession, const std::string& acces
 // sync (real-timestamp failures) plus every legacy (startTimeUtc == 0)
 // session, which drainLegacySessions handles next.
 void drainRealTimestampSessions(GrimmoryApiSession& apiSession, const std::string& accessToken,
-                                GrimmoryBookSidecar& sidecar, const std::string& path,
-                                GrimmorySyncSummary& summary, bool& outAnySynced) {
+                                GrimmoryBookSidecar& sidecar, const std::string& path, GrimmorySyncSummary& summary,
+                                bool& outAnySynced) {
   std::vector<GrimmoryPendingSession> remaining;
   remaining.reserve(sidecar.pendingSessions.size());
 
@@ -602,9 +602,8 @@ void drainRealTimestampSessions(GrimmoryApiSession& apiSession, const std::strin
 // progress/page delta across everything queued since the last sync are
 // meaningful. "now" is whatever runSync() established just before calling
 // this (freshly NTP-synced where possible).
-void drainLegacySessions(GrimmoryApiSession& apiSession, const std::string& accessToken,
-                         GrimmoryBookSidecar& sidecar, const std::string& path, GrimmorySyncSummary& summary,
-                         int64_t now, bool& outAnySynced) {
+void drainLegacySessions(GrimmoryApiSession& apiSession, const std::string& accessToken, GrimmoryBookSidecar& sidecar,
+                         const std::string& path, GrimmorySyncSummary& summary, int64_t now, bool& outAnySynced) {
   if (sidecar.pendingSessions.empty()) return;
 
   uint32_t totalDuration = 0;
@@ -623,8 +622,8 @@ void drainLegacySessions(GrimmoryApiSession& apiSession, const std::string& acce
 
   const size_t sessionsCombined = sidecar.pendingSessions.size();
   if (GrimmoryApiClient::postReadingSession(apiSession, accessToken, request) != GrimmoryApiClient::OK) {
-    LOG_ERR("Grimmory", "Failed to sync aggregated reading session for %s (%u queued session(s), %u sec)",
-            path.c_str(), (unsigned)sessionsCombined, (unsigned)totalDuration);
+    LOG_ERR("Grimmory", "Failed to sync aggregated reading session for %s (%u queued session(s), %u sec)", path.c_str(),
+            (unsigned)sessionsCombined, (unsigned)totalDuration);
     summary.sessionsFailed += static_cast<int>(sessionsCombined);
     return;
   }
@@ -635,6 +634,75 @@ void drainLegacySessions(GrimmoryApiSession& apiSession, const std::string& acce
   sidecar.pendingSessions.clear();
   summary.sessionsSynced += static_cast<int>(sessionsCombined);
   outAnySynced = true;
+}
+
+// Bounds a single reading-sessions-for-book page, same reasoning as
+// BOOKS_PAGE_SIZE: a book's full history is fetched every sync (see
+// importRemoteSessions below) since the server's pagination order for this
+// endpoint isn't documented, so keeping each page small keeps peak parse
+// memory bounded regardless of how many sessions a heavily-read book has
+// accumulated.
+constexpr int READING_SESSIONS_PAGE_SIZE = 20;
+
+// Fetches every remote reading session for one already-matched book and
+// forwards the ones not yet imported (id > sidecar.lastImportedSessionId) to
+// onImportedSession, then advances the watermark to the largest id seen
+// across ALL fetched sessions (not just the new ones) so a later sync stays
+// correct even if the server doesn't paginate in id order. Re-scanning the
+// whole per-book history every sync is deliberate: it's the only way to stay
+// correct without a documented sort order, and a book's session count is
+// small enough for this to be cheap.
+void importRemoteSessionsForBook(
+    GrimmoryApiSession& apiSession, const std::string& accessToken, GrimmoryBookSidecar& sidecar,
+    const std::string& path, GrimmorySyncSummary& summary,
+    const std::function<void(const std::string&, const GrimmoryRemoteReadingSession&)>& onImportedSession) {
+  const int64_t watermarkBefore = sidecar.lastImportedSessionId;
+  int64_t maxIdSeen = watermarkBefore;
+
+  int page = 0;
+  int totalPages = 1;
+  while (page < totalPages) {
+    int pageTotalPages = 0;
+    const auto result = GrimmoryApiClient::getReadingSessionsForBook(apiSession, accessToken, sidecar.grimmoryBookId,
+                                                                     page, READING_SESSIONS_PAGE_SIZE, pageTotalPages,
+                                                                     [&](const GrimmoryRemoteReadingSession& session) {
+                                                                       if (session.id > maxIdSeen)
+                                                                         maxIdSeen = session.id;
+                                                                       if (session.id > watermarkBefore) {
+                                                                         onImportedSession(path, session);
+                                                                         summary.remoteSessionsImported++;
+                                                                       }
+                                                                     });
+
+    if (result != GrimmoryApiClient::OK) {
+      LOG_ERR("Grimmory", "Failed to fetch reading sessions for %s (grimmoryBookId=%lld) page %d", path.c_str(),
+              (long long)sidecar.grimmoryBookId, page);
+      break;  // keep whatever watermark progress was made from earlier pages this run
+    }
+    totalPages = pageTotalPages;
+    page++;
+  }
+
+  if (maxIdSeen > sidecar.lastImportedSessionId) {
+    sidecar.lastImportedSessionId = maxIdSeen;
+  }
+}
+
+// Imports remote reading-session history for every matched book, so time
+// read on Grimmory's own web/native reader (or any other KOReader-sync
+// client pointed at the same server) shows up in this device's local
+// per-book and all-time reading stats. See importRemoteSessionsForBook for
+// the per-book watermark logic.
+void importRemoteSessions(
+    GrimmoryApiSession& apiSession, const std::string& accessToken,
+    std::unordered_map<std::string, GrimmoryBookSidecar>& sidecarsByPath, GrimmorySyncSummary& summary,
+    const std::function<void(const std::string&, const GrimmoryRemoteReadingSession&)>& onImportedSession) {
+  if (!onImportedSession) return;  // no caller-supplied sink; nothing to do
+
+  for (auto& [path, sidecar] : sidecarsByPath) {
+    if (!sidecar.isMatched()) continue;
+    importRemoteSessionsForBook(apiSession, accessToken, sidecar, path, summary, onImportedSession);
+  }
 }
 
 // Drains a book's pending sessions in two passes: real-timestamp sessions
@@ -658,8 +726,9 @@ void drainPendingSessions(GrimmoryApiSession& apiSession, const std::string& acc
 }
 }  // namespace
 
-GrimmorySyncSummary GrimmorySyncEngine::runSync(const std::vector<std::string>& bookPaths,
-                                                const bool resolveSingleBookProgress) {
+GrimmorySyncSummary GrimmorySyncEngine::runSync(
+    const std::vector<std::string>& bookPaths, const bool resolveSingleBookProgress,
+    const std::function<void(const std::string&, const GrimmoryRemoteReadingSession&)>& onImportedSession) {
   GrimmorySyncSummary summary;
 
   // One connection for the whole run: login, every shelves/books-page
@@ -721,6 +790,7 @@ GrimmorySyncSummary GrimmorySyncEngine::runSync(const std::vector<std::string>& 
     std::vector<std::string> syncedPaths;
     drainPendingSessions(apiSession, accessToken, sidecarsByPath, summary, static_cast<int64_t>(time(nullptr)),
                          syncedPaths);
+    importRemoteSessions(apiSession, accessToken, sidecarsByPath, summary, onImportedSession);
 
     const bool needsSingleBookResolve =
         hasSingleBookTarget && sidecarsByPath.count(singleBookPath) && sidecarsByPath.at(singleBookPath).isMatched();

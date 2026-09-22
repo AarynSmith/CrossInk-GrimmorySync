@@ -33,6 +33,7 @@ GrimmoryBookSidecar GrimmoryBookSidecar::load(const std::string& bookPath) {
   sidecar.grimmoryBookId = doc["grimmoryBookId"] | (int64_t)-1;
   sidecar.remotePageCount = doc["remotePageCount"] | (uint32_t)0;
   sidecar.initialProgressPulled = doc["initialProgressPulled"] | false;
+  sidecar.lastImportedSessionId = doc["lastImportedSessionId"] | (int64_t)0;
 
   for (JsonVariantConst shelf : doc["shelves"].as<JsonArrayConst>()) {
     const char* name = shelf | "";
@@ -61,6 +62,7 @@ bool GrimmoryBookSidecar::save(const std::string& bookPath) const {
   doc["grimmoryBookId"] = grimmoryBookId;
   doc["remotePageCount"] = remotePageCount;
   doc["initialProgressPulled"] = initialProgressPulled;
+  doc["lastImportedSessionId"] = lastImportedSessionId;
 
   JsonArray shelvesArray = doc["shelves"].to<JsonArray>();
   for (const auto& shelf : shelves) {

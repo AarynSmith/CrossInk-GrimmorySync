@@ -52,6 +52,14 @@ class GrimmoryBookSidecar {
   // back (server had progress or definitively didn't), not on a transient
   // network/server failure, so a failed attempt can retry next sync.
   bool initialProgressPulled = false;
+  // High-water mark for GrimmorySyncEngine::importRemoteSessions: the
+  // largest server-side reading-session `id` already folded into this
+  // device's local reading stats (BookReadingStats/GlobalReadingStats), so a
+  // later sync only imports sessions newer than this instead of re-adding
+  // the same reading time every run. 0 means "never imported" — including
+  // sidecars written before this field existed, so a book matched in an
+  // earlier sync still gets its full remote session history imported once.
+  int64_t lastImportedSessionId = 0;
   std::vector<std::string> shelves;
   std::vector<GrimmoryPendingSession> pendingSessions;
 

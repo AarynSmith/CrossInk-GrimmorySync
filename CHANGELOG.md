@@ -15,6 +15,7 @@
 - "Sync to Grimmory" hotkey/quick-action, assignable to the Power button (short/long press) and the reader's long-press Confirm/Back actions, alongside the existing "Sync Progress" action. Triggered from the home screen or another non-reader screen, it syncs every recent book, same as Settings' "Sync Now"; triggered while a book is open, it syncs only that book and returns to the reader afterward.
 - Grimmory Sync Behavior setting (Settings > System > Grimmory Sync), matching KOReader sync's Ask/Smart choice: "Ask every time" shows an Apply-remote/Upload-local screen whenever the single-book sync hotkey finds local and remote progress differ; "Smart sync" resolves it automatically (pulling remote if it's ahead, pushing local if it's ahead) and returns to the reader without waiting for a Back press.
 - "Sync to Grimmory" is now in the pull-down drawer's Sync & Transfer menu, on touch devices.
+- Grimmory sync now imports a matched book's remote reading-session history (e.g. from Grimmory's own web/native reader, or another KOReader-sync client) into this device's local per-book and all-time reading stats, so reading time from other clients shows up in the Reading Stats screens. Imported sessions add to reading time and session counts and can move a book's recorded start date earlier, but do not contribute to the pages-turned count, since remote sessions don't report a local page number.
 
 ### Changed
 

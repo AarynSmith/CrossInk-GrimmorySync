@@ -56,6 +56,27 @@ struct GrimmoryReadingSession {
   uint32_t endPage = 0;
 };
 
+// One reading session as reported by the server for GrimmoryReadingSessions
+// import (GET /api/v1/reading-sessions/book/<id>), i.e. the read direction
+// opposite postReadingSession above. `id` is the server's opaque session
+// identifier, used as an import watermark (see
+// GrimmoryBookSidecar::lastImportedSessionId) to avoid re-importing the same
+// session into local reading stats on a later sync. startTime/endTime are
+// Unix seconds (UTC) after parsing the server's ISO-8601 string. The server
+// also reports startLocation/endLocation/bookTitle/bookType, but those are
+// left unparsed here: startLocation/endLocation are opaque per-reader
+// position strings with no reliable mapping to a local page number, and
+// bookTitle/bookType aren't needed once a session is already known to belong
+// to a specific local book path.
+struct GrimmoryRemoteReadingSession {
+  int64_t id = 0;
+  int64_t startTime = 0;
+  int64_t endTime = 0;
+  uint32_t durationSeconds = 0;
+  float startProgress = 0.0f;
+  float endProgress = 0.0f;
+};
+
 // The user's koreader-sync account on the Grimmory server (GET/PUT
 // /api/v1/koreader-users/me) — a separate credential pair from the main
 // Grimmory login, used to authenticate the koreader-sync-protocol progress
@@ -134,6 +155,16 @@ class GrimmoryApiClient {
 
   static Error postReadingSession(GrimmoryApiSession& apiSession, const std::string& accessToken,
                                   const GrimmoryReadingSession& session);
+
+  // Fetches one page (0-indexed, pageSize items, server max 100) of
+  // GET /api/v1/reading-sessions/book/<bookId>, invoking onSession once per
+  // session as the response is parsed and setting outTotalPages from the
+  // page envelope, same streaming-callback shape as getBooksPage. Used to
+  // import a matched book's remote reading-session history into local
+  // reading stats (see GrimmorySyncEngine::importRemoteSessions).
+  static Error getReadingSessionsForBook(GrimmoryApiSession& apiSession, const std::string& accessToken, int64_t bookId,
+                                         int page, int pageSize, int& outTotalPages,
+                                         const std::function<void(const GrimmoryRemoteReadingSession&)>& onSession);
 
   // GET /api/v1/koreader-users/me — the koreader-sync account tied to the
   // main (JWT) login. Returns an all-default GrimmoryKoreaderUser (empty

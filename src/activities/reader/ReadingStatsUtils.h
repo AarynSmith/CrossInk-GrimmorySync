@@ -40,6 +40,12 @@ bool readingStatsDateFromDayIndex(uint32_t dayIndex, ReadingStatsDate& outDate);
 uint8_t readingStatsDayOfWeekIndex(const ReadingStatsDate& date);  // Monday = 0
 ReadingTimeBucket readingTimeBucketForHour(uint8_t hour);
 bool getCurrentLocalReadingStatsDateTime(ReadingStatsDateTime& outDateTime);
+// Converts an arbitrary UTC Unix timestamp (e.g. a remote Grimmory reading
+// session's startTime) to local wall-clock time, applying the same
+// SETTINGS.clockUtcOffsetQ offset getCurrentLocalReadingStatsDateTime()
+// applies to the RTC's current time. Returns false (outDateTime left
+// default-constructed) if the resulting date/time is invalid.
+bool readingStatsDateTimeFromUtcEpoch(int64_t epochSeconds, ReadingStatsDateTime& outDateTime);
 uint16_t readingSpanDaysInclusive(const ReadingStatsDate& start, const ReadingStatsDate& end);
 uint16_t readingSpanDaysElapsed(const ReadingStatsDate& start, const ReadingStatsDate& end);
 void formatReadingStatsShortDate(const ReadingStatsDate& date, char* buf, size_t len);

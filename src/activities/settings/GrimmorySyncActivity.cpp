@@ -1,5 +1,6 @@
 #include "GrimmorySyncActivity.h"
 
+#include <Epub.h>
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <I18n.h>
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <unordered_map>
 
 #include "CrossPointSettings.h"
 #include "GrimmorySyncEngine.h"
@@ -16,10 +18,55 @@
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
 #include "activities/network/WifiSelectionActivity.h"
+#include "activities/reader/BookReadingStats.h"
+#include "activities/reader/GlobalReadingStats.h"
+#include "activities/reader/ReadingStatsUtils.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/WifiUtils.h"
+
+namespace {
+constexpr char EPUB_CACHE_DIR[] = "/.crosspoint";
+
+// Folds one imported Grimmory reading session into local per-book and
+// all-time reading stats, mirroring the thresholds EpubReaderActivity::
+// onExit() uses for a live session (see EpubReaderActivity.cpp:2342-2435):
+// sessions under 10s don't count at all, under 60s don't bump the session
+// count, and only a 120s+ session can move startDate. Unlike the live path,
+// startDate here takes the *earliest* qualifying date seen (local or
+// imported) rather than "first one ever recorded" — an imported session can
+// predate every local session already on file (e.g. a book read on
+// Grimmory's web reader before ever being opened on this device), and
+// dropping that history because a later startDate is already set would
+// misreport when the book was actually started. This min() reduction is
+// commutative, so it gives the correct result regardless of what order
+// sessions are folded in. finishedDate/isCompleted are intentionally left
+// untouched: the remote session schema has no equivalent "finished" signal.
+void applyImportedGrimmorySession(BookReadingStats& stats, GlobalReadingStats& globalStats,
+                                  const GrimmoryRemoteReadingSession& session) {
+  if (session.durationSeconds < 10) return;
+
+  stats.totalReadingSeconds += session.durationSeconds;
+  globalStats.totalReadingSeconds += session.durationSeconds;
+
+  if (session.durationSeconds >= 60) {
+    stats.sessionCount++;
+    globalStats.totalSessions++;
+  }
+
+  ReadingStatsDateTime localStart;
+  if (readingStatsDateTimeFromUtcEpoch(session.startTime, localStart)) {
+    stats.recordReadingSpan(localStart, session.durationSeconds);
+    globalStats.recordReadingSpan(localStart, session.durationSeconds);
+
+    if (session.durationSeconds >= 120 && !stats.startDateManual &&
+        (!stats.startDate.isValid() || compareReadingStatsDate(localStart.date, stats.startDate) < 0)) {
+      stats.startDate = localStart.date;
+    }
+  }
+}
+}  // namespace
 
 void GrimmorySyncActivity::onWifiSelectionComplete(const bool success) {
   if (!success) {
@@ -71,7 +118,36 @@ void GrimmorySyncActivity::performSync() {
                    [](const RecentBook& book) { return book.path; });
   }
 
-  const auto summary = GrimmorySyncEngine::runSync(paths, /*resolveSingleBookProgress=*/!singleBookPath.empty());
+  // Accumulated here (keyed by cache path) rather than loaded/saved per
+  // session: a book's first import can carry its whole remote history, and
+  // this keeps that to one load and one save per book regardless of how many
+  // sessions it had. Only touched at all when reading-stats tracking is on,
+  // matching EpubReaderActivity::onExit()'s own SETTINGS.shouldTrackReadingStats() gate.
+  const bool trackStats = SETTINGS.shouldTrackReadingStats();
+  std::unordered_map<std::string, BookReadingStats> bookStatsByCachePath;
+  GlobalReadingStats globalStats = trackStats ? GlobalReadingStats::load() : GlobalReadingStats{};
+  bool globalStatsDirty = false;
+
+  const auto onImportedSession = [&](const std::string& bookPath, const GrimmoryRemoteReadingSession& session) {
+    if (!trackStats) return;
+    const std::string cachePath = Epub::cachePathForFilePath(bookPath, EPUB_CACHE_DIR);
+    auto it = bookStatsByCachePath.find(cachePath);
+    if (it == bookStatsByCachePath.end()) {
+      it = bookStatsByCachePath.emplace(cachePath, BookReadingStats::load(cachePath)).first;
+    }
+    applyImportedGrimmorySession(it->second, globalStats, session);
+    globalStatsDirty = true;
+  };
+
+  const auto summary =
+      GrimmorySyncEngine::runSync(paths, /*resolveSingleBookProgress=*/!singleBookPath.empty(), onImportedSession);
+
+  for (const auto& [cachePath, stats] : bookStatsByCachePath) {
+    stats.save(cachePath);
+  }
+  if (globalStatsDirty) {
+    globalStats.save();
+  }
 
   RenderLock lock(*this);
   if (!summary.succeeded()) {
@@ -84,6 +160,7 @@ void GrimmorySyncActivity::performSync() {
   sessionsSynced = summary.sessionsSynced;
   sessionsFailed = summary.sessionsFailed;
   progressPushFailed = summary.progressPushFailed;
+  remoteSessionsImported = summary.remoteSessionsImported;
 
   if (!singleBookPath.empty()) {
     progressOutcome = summary.singleBookProgressOutcome;
@@ -240,6 +317,11 @@ void GrimmorySyncActivity::render(RenderLock&&) {
     snprintf(summaryLine, sizeof(summaryLine), tr(STR_GRIMMORY_SYNC_SUMMARY_FORMAT), booksMatched, sessionsSynced);
     renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, summaryLine);
     int summaryLineIndex = 1;
+    if (remoteSessionsImported > 0) {
+      char importedLine[64];
+      snprintf(importedLine, sizeof(importedLine), tr(STR_GRIMMORY_SESSIONS_IMPORTED_FORMAT), remoteSessionsImported);
+      renderer.drawCenteredText(UI_10_FONT_ID, top + (height + 10) * (++summaryLineIndex), importedLine);
+    }
     if (sessionsFailed > 0) {
       char failedLine[64];
       snprintf(failedLine, sizeof(failedLine), tr(STR_GRIMMORY_SESSIONS_RETRY_FORMAT), sessionsFailed);

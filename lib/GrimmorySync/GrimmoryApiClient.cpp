@@ -70,6 +70,34 @@ std::string formatIso8601(const int64_t unixSeconds) {
   return std::string(buf);
 }
 
+// Inverse of formatIso8601, for parsing the server's reading-session
+// timestamps (see getReadingSessionsForBook). Tolerates an optional
+// fractional-seconds suffix and/or trailing 'Z'/offset (sscanf's %d simply
+// stops at the first non-digit), since Spring Boot's default Instant
+// serialization can include fractional seconds. Returns false, leaving
+// outUnixSeconds untouched, if the leading date/time fields don't parse.
+bool parseIso8601(const std::string& iso, int64_t& outUnixSeconds) {
+  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  if (sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &second) != 6) {
+    return false;
+  }
+
+  struct tm tmVal{};
+  tmVal.tm_year = year - 1900;
+  tmVal.tm_mon = month - 1;
+  tmVal.tm_mday = day;
+  tmVal.tm_hour = hour;
+  tmVal.tm_min = minute;
+  tmVal.tm_sec = second;
+
+  // mktime interprets tm as local time, but this toolchain never sets TZ (no
+  // setenv("TZ", ...)/tzset() calls anywhere in this firmware), so the C
+  // library's default UTC timezone makes mktime behave as an effective
+  // timegm here — same convention HalClock::getUtcEpochSeconds() relies on.
+  outUnixSeconds = static_cast<int64_t>(mktime(&tmVal));
+  return true;
+}
+
 #ifdef SIMULATOR
 bool isHttpsUrl(const std::string& url) { return url.rfind("https://", 0) == 0; }
 #endif
@@ -295,6 +323,23 @@ void buildShelfBooksJsonFilter(JsonDocument& filter) {
   addBookFieldsToFilter(root.add<JsonObject>());
 }
 
+// GET /api/v1/reading-sessions/book/<id>'s envelope, same shape as
+// getBooksPage's: {"content": [...], "page": {"totalPages": N}}. Filtered to
+// just the fields GrimmoryRemoteReadingSession needs, for the same reason
+// addBookFieldsToFilter exists — bookTitle/bookType/startLocation/
+// endLocation/createdAt would otherwise all be parsed into the JsonDocument
+// for no benefit.
+void buildReadingSessionsPageJsonFilter(JsonDocument& filter) {
+  filter["page"]["totalPages"] = true;
+  JsonObject session = filter["content"].to<JsonArray>().add<JsonObject>();
+  session["id"] = true;
+  session["startTime"] = true;
+  session["endTime"] = true;
+  session["durationSeconds"] = true;
+  session["startProgress"] = true;
+  session["endProgress"] = true;
+}
+
 // Shared by getBooksPage and getShelfBooks: builds a GrimmoryBookSummary
 // from one (filtered) book object and hands it to the caller's callback.
 void parseBookSummary(JsonObjectConst book, const std::function<void(const GrimmoryBookSummary&)>& onBook) {
@@ -442,6 +487,53 @@ GrimmoryApiClient::Error GrimmoryApiClient::getShelfBooks(
 
   for (JsonObjectConst book : response.as<JsonArrayConst>()) {
     parseBookSummary(book, onBook);
+  }
+  return OK;
+}
+
+GrimmoryApiClient::Error GrimmoryApiClient::getReadingSessionsForBook(
+    GrimmoryApiSession& apiSession, const std::string& accessToken, const int64_t bookId, const int page,
+    const int pageSize, int& outTotalPages, const std::function<void(const GrimmoryRemoteReadingSession&)>& onSession) {
+  char path[80];
+  snprintf(path, sizeof(path), "/api/v1/reading-sessions/book/%lld?page=%d&size=%d", (long long)bookId, page, pageSize);
+
+  std::string responseBody;
+  const Error result = rawRequest(apiSession, "GET", path, accessToken, nullptr, responseBody);
+  if (result != OK) return result;
+
+  LOG_INF("Grimmory",
+          "Reading sessions for book %lld page %d body: %u bytes, heap before parse: %u free / %u max-alloc",
+          (long long)bookId, page, (unsigned)responseBody.size(), (unsigned)ESP.getFreeHeap(),
+          (unsigned)ESP.getMaxAllocHeap());
+
+  JsonDocument filter;
+  buildReadingSessionsPageJsonFilter(filter);
+  JsonDocument response;
+  const DeserializationError error =
+      deserializeJson(response, responseBody, DeserializationOption::Filter(filter.as<JsonVariantConst>()));
+  if (error) {
+    LOG_ERR("Grimmory", "Reading sessions page response JSON parse failed: %s", error.c_str());
+    logResponsePreview("Reading sessions page", responseBody);
+    return JSON_ERROR;
+  }
+
+  outTotalPages = response["page"]["totalPages"] | 0;
+
+  for (JsonObjectConst session : response["content"].as<JsonArrayConst>()) {
+    GrimmoryRemoteReadingSession entry;
+    entry.id = session["id"] | (int64_t)0;
+    entry.durationSeconds = session["durationSeconds"] | (uint32_t)0;
+    entry.startProgress = session["startProgress"] | 0.0f;
+    entry.endProgress = session["endProgress"] | 0.0f;
+
+    const char* startTimeStr = session["startTime"] | "";
+    const char* endTimeStr = session["endTime"] | "";
+    if (!parseIso8601(startTimeStr, entry.startTime) || !parseIso8601(endTimeStr, entry.endTime)) {
+      LOG_ERR("Grimmory", "Reading session %lld has unparseable timestamp(s) (\"%s\" / \"%s\"); skipping",
+              (long long)entry.id, startTimeStr, endTimeStr);
+      continue;
+    }
+    onSession(entry);
   }
   return OK;
 }
