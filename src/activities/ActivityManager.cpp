@@ -124,9 +124,8 @@ FrontlightPanelContext buildFrontlightPanelContext(Activity& activity, GfxRender
         makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, statsTitle, cachePath, grimmoryShelves, bookStats,
                                              progress, false, 0, global, GlobalReadingStats::loadAggregated(global));
   } else {
-    context.readingStatsActivity = makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, statsTitle, cachePath,
-                                                                        grimmoryShelves, bookStats, progress, false, 0,
-                                                                        global);
+    context.readingStatsActivity = makeUniqueNoThrow<BookStatsActivity>(
+        renderer, mappedInput, statsTitle, cachePath, grimmoryShelves, bookStats, progress, false, 0, global);
   }
   return context;
 }

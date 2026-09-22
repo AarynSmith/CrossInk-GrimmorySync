@@ -15,6 +15,7 @@
 
 #include <algorithm>
 
+#include "../settings/GrimmorySyncActivity.h"
 #include "BookStatsActivity.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -22,7 +23,6 @@
 #include "MappedInputManager.h"
 #include "QuickActions.h"
 #include "ReaderUtils.h"
-#include "../settings/GrimmorySyncActivity.h"
 #include "RecentBooksStore.h"
 #include "XtcReaderChapterSelectionActivity.h"
 #include "XtcReaderMenuActivity.h"
@@ -827,13 +827,13 @@ std::unique_ptr<Activity> XtcReaderActivity::createFrontlightReadingStatsActivit
   const bool hasSyncedStats = GlobalReadingStats::hasSyncedStats();
   // XTC has no ISBN/identifier to match against Grimmory, so shelves are always empty.
   if (hasSyncedStats) {
-    return makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(),
-                                                std::vector<std::string>{}, displayStats, getCurrentBookProgressPercent(), false, 0, globalStats,
-                                                GlobalReadingStats::loadAggregated(globalStats));
+    return makeUniqueNoThrow<BookStatsActivity>(
+        renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(), std::vector<std::string>{}, displayStats,
+        getCurrentBookProgressPercent(), false, 0, globalStats, GlobalReadingStats::loadAggregated(globalStats));
   }
   return makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, xtc->getTitle(), xtc->getCachePath(),
-                                              std::vector<std::string>{}, displayStats,
-                                              getCurrentBookProgressPercent(), false, 0, globalStats);
+                                              std::vector<std::string>{}, displayStats, getCurrentBookProgressPercent(),
+                                              false, 0, globalStats);
 }
 
 void XtcReaderActivity::onFrontlightPanelClosed() {

@@ -24,7 +24,9 @@ constexpr fui::ActionId ACTION_ROW = 1;
 }  // namespace
 
 GrimmoryShelfSelectActivity::GrimmoryShelfSelectActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : Activity(NAME, renderer, mappedInput), uiTarget(makeUiTarget(renderer)), app(uiTarget, uiTarget.deviceContext()) {}
+    : Activity(NAME, renderer, mappedInput),
+      uiTarget(makeUiTarget(renderer)),
+      app(uiTarget, uiTarget.deviceContext()) {}
 
 void GrimmoryShelfSelectActivity::onWifiSelectionComplete(const bool success) {
   if (!success) {

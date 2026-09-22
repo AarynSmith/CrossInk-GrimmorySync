@@ -2388,10 +2388,9 @@ void HomeActivity::onReadingStatsOpen() {
   const std::vector<std::string> grimmoryShelves =
       isEpub ? GrimmoryBookSidecar::load(bookPath).shelves : std::vector<std::string>{};
   if (showAllDevicesStats) {
-    startActivityForResult(std::make_unique<BookStatsActivity>(renderer, mappedInput, bookTitle, cachePath,
-                                                               grimmoryShelves, currentBookStats,
-                                                               currentBookProgressPercent, false, 0, globalStats,
-                                                               allDevicesGlobalStats, true),
+    startActivityForResult(std::make_unique<BookStatsActivity>(
+                               renderer, mappedInput, bookTitle, cachePath, grimmoryShelves, currentBookStats,
+                               currentBookProgressPercent, false, 0, globalStats, allDevicesGlobalStats, true),
                            [this](const ActivityResult& result) {
                              mappedInput.suppressNextConfirmRelease();
                              const auto* statsResult = std::get_if<ReadingStatsResult>(&result.data);

@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "CrossPointSettings.h"
-#include "GrimmoryCredentialStore.h"
 #include "DeviceCapabilities.h"
+#include "GrimmoryCredentialStore.h"
 #include "KOReaderCredentialStore.h"
 #include "QuickActions.h"
 #include "activities/settings/SettingsActivity.h"

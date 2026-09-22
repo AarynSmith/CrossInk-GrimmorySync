@@ -129,8 +129,7 @@ void GrimmoryIdentifierScanner::classifyCurrentIdentifier() {
     } else if (digits.size() == 10 && isbn10.empty()) {
       isbn10 = digits;
     }
-  } else if ((scheme.find("ASIN") != std::string::npos || scheme.find("AMAZON") != std::string::npos) &&
-             asin.empty()) {
+  } else if ((scheme.find("ASIN") != std::string::npos || scheme.find("AMAZON") != std::string::npos) && asin.empty()) {
     asin = trim(body);
   }
 }

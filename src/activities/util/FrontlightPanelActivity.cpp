@@ -229,8 +229,7 @@ void FrontlightPanelActivity::openSyncDialog() {
   const bool canSyncGrimmory = context.activeEpub || !context.activeReaderBook;
   const bool canSendBook = !context.bookPath.empty();
   optionPopup.show(StrId::STR_SYNC_AND_TRANSFER, OPTIONS.data(), OPTIONS.size(),
-                   canSyncGrimmory ? 0 : (canSyncBookProgress ? 1 : 3),
-                   [this](const int index) {
+                   canSyncGrimmory ? 0 : (canSyncBookProgress ? 1 : 3), [this](const int index) {
                      drawerState.syncDialogOpen = false;
                      FrontlightPanelResult panelResult;
                      panelResult.state = drawerState;

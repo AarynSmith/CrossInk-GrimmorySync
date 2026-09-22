@@ -11,6 +11,7 @@
 
 #include <algorithm>
 
+#include "../settings/GrimmorySyncActivity.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "GlobalActions.h"
@@ -19,7 +20,6 @@
 #include "ReaderUtils.h"
 #include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
-#include "../settings/GrimmorySyncActivity.h"
 #include "activities/boot_sleep/SleepCoverAssets.h"
 #include "activities/home/FileBrowserActionActivity.h"
 #include "components/UITheme.h"

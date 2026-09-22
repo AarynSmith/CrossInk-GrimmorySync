@@ -34,11 +34,10 @@ void drawPageIndicators(const GfxRenderer& renderer, const int currentPage, cons
 }  // namespace
 
 BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,
-                                     const std::string& bookCachePath,
-                                     const std::vector<std::string>& grimmoryShelves, const BookReadingStats& stats,
-                                     const float progressPercent, const bool hasEstimatedTimeLeft,
-                                     const uint32_t estimatedTimeLeftSeconds, const GlobalReadingStats& globalStats,
-                                     const bool returnToHomeOnExit)
+                                     const std::string& bookCachePath, const std::vector<std::string>& grimmoryShelves,
+                                     const BookReadingStats& stats, const float progressPercent,
+                                     const bool hasEstimatedTimeLeft, const uint32_t estimatedTimeLeftSeconds,
+                                     const GlobalReadingStats& globalStats, const bool returnToHomeOnExit)
     : Activity("BookStats", renderer, mappedInput),
       bookTitle(title),
       bookCachePath(bookCachePath),
@@ -51,11 +50,11 @@ BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& 
       estimatedTimeLeftSeconds(estimatedTimeLeftSeconds) {}
 
 BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,
-                                     const std::string& bookCachePath,
-                                     const std::vector<std::string>& grimmoryShelves, const BookReadingStats& stats,
-                                     const float progressPercent, const bool hasEstimatedTimeLeft,
-                                     const uint32_t estimatedTimeLeftSeconds, const GlobalReadingStats& globalStats,
-                                     const GlobalReadingStats& allDevicesStats, const bool returnToHomeOnExit)
+                                     const std::string& bookCachePath, const std::vector<std::string>& grimmoryShelves,
+                                     const BookReadingStats& stats, const float progressPercent,
+                                     const bool hasEstimatedTimeLeft, const uint32_t estimatedTimeLeftSeconds,
+                                     const GlobalReadingStats& globalStats, const GlobalReadingStats& allDevicesStats,
+                                     const bool returnToHomeOnExit)
     : Activity("BookStats", renderer, mappedInput),
       bookTitle(title),
       bookCachePath(bookCachePath),
