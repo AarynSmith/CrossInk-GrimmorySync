@@ -613,7 +613,7 @@ void XtcReaderActivity::syncStatsTrackingState() {
   if (!xtc) return;
   const bool active = SETTINGS.shouldTrackReadingStats() && bookStatsEnabled;
   if (active == statsTrackingActive) return;
-  if (statsTrackingActive && !active) {
+  if (statsTrackingActive) {
     pendingStatsCommit = true;
     if (stats.save(xtc->getCachePath())) {
       globalStats.save();
@@ -849,6 +849,7 @@ std::unique_ptr<Activity> XtcReaderActivity::createFrontlightReadingStatsActivit
   if (!xtc || !statsTrackingActive) return {};
 
   BookReadingStats displayStats = stats;
+  // cppcheck-suppress knownConditionTrueFalse
   if (statsTrackingActive) {
     displayStats.totalReadingSeconds = displayStats.totalReadingSeconds > UINT32_MAX - sessionReadingSeconds
                                            ? UINT32_MAX

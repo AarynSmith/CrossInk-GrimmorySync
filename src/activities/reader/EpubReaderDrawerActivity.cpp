@@ -488,6 +488,7 @@ void EpubReaderDrawerActivity::onExit() {
   commitSettings();
   ownedPreviewModel.reset();
   if (!mappedInput.hasTouchHardware()) {
+    // cppcheck-suppress unreadVariable
     const auto heap = MemoryBudget::snapshot();
     LOG_DBG("ERDM", "Button preview released: free=%u maxAlloc=%u", heap.freeHeap, heap.maxAllocHeap);
   }
@@ -887,6 +888,7 @@ void EpubReaderDrawerActivity::buildDrawer(UiApp::ScreenType& screen) {
   const fui::Rect tabs = buttonDevice ? screen.takeTop(tabBarHeight) : screen.takeBottom(tabBarHeight);
   buildTabBar(screen, tabs, buttonDevice);
   samplePreviewBounds = {};
+  // cppcheck-suppress knownConditionTrueFalse
   if (showsSamplePreview()) {
     const auto& metrics = UITheme::getInstance().getMetrics();
     // In portrait, keep the sample at its pre-header height so the new book
@@ -1883,7 +1885,6 @@ void EpubReaderDrawerActivity::showEnumOptions(const RowId row) {
   uint8_t currentRaw = 0;
 
   if (row == RowId::FontSize) {
-    if (draft.sdFontFamilyName[0] != '\0') sdFontSystem.refreshIfDirty();
     if (draft.sdFontFamilyName[0] != '\0') {
       sdFontSystem.refreshIfDirty();
       if (const auto* family = sdFontSystem.registry().findFamily(draft.sdFontFamilyName.data())) {
@@ -2533,6 +2534,7 @@ void EpubReaderDrawerActivity::renderPreviewUnavailable() {
 bool EpubReaderDrawerActivity::renderPreview(int& previewFontId,
                                              std::optional<FontCacheManager::PrewarmScope>& prewarmScope) {
   previewFontId = -1;
+  // cppcheck-suppress knownConditionTrueFalse
   if (CROSSINK_APP_READER_SAMPLE_PREVIEW && !showsSamplePreview()) return false;
   if (!previewDirty) return false;
   previewDirty = false;
@@ -2841,6 +2843,7 @@ void EpubReaderDrawerActivity::render(RenderLock&&) {
   if (CROSSINK_APP_READER_SAMPLE_PREVIEW) {
     previewDirty = true;  // The full-screen UI cleared the sample area as well.
     previewRendered = renderPreview(previewFontId, previewPrewarmScope);
+    // cppcheck-suppress knownConditionTrueFalse
     if (showsSamplePreview() && previewUnavailable) {
       app.render();  // A failed font selection rolled the draft back; repaint its values too.
       drawButtonBookHeader();

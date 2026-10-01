@@ -20,6 +20,8 @@ concurrency:
 
 jobs:
   deploy:
+    # The site is published from the upstream repository; forks have no Pages site.
+    if: github.repository == 'uxjulia/CrossInk'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
