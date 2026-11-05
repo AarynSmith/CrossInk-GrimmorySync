@@ -452,23 +452,54 @@ void testFamilyMissingGlyphUsesReplacementFallback() {
 void testFamilySpaceGlyphsStayBlank() {
   printf("testFamilySpaceGlyphsStayBlank...\n");
 
-  // EPUB paragraph indentation uses U+2003 EM SPACE. If the selected reading font
-  // lacks that exact glyph, it should stay blank/null like upstream, not become the
-  // visible missing-glyph marker or an ASCII space with its own extra width.
+  // Missing em spaces retain a font-relative blank advance, with no visible box.
   ASSERT_EQ(testFontFamily.getFallbackCodepoint(0x2003), 0x2003);
 
   int w = 0, h = 0;
   testFontFamily.getTextDimensions("\xE2\x80\x83", &w, &h);
   printf("  family dimensions(U+2003) = %d x %d\n", w, h);
 
-  ASSERT_EQ(w, 0);
+  ASSERT_EQ(w, 0);  // No ink in a space by itself.
   ASSERT_EQ(h, 0);
 
   testFontFamily.getTextDimensions("o\xE2\x80\x83o", &w, &h);
   printf("  family width(\"o U+2003 o\") = %d\n", w);
-  ASSERT_EQ(w, textWidth("oo"));
+  ASSERT_EQ(w, 26);  // o advance (9) + synthetic em (9) + o ink (8).
 
   printf("  Unicode space fallbacks stay blank\n");
+  PASS();
+}
+
+void testFamilyInkBounds() {
+  printf("testFamilyInkBounds...\n");
+  static const EpdGlyph glyphs[] = {
+      {0, 0, 64, 0, 0, 0, 0},    // space
+      {7, 6, 130, 0, 8, 0, 0},   // a: ink ends above the baseline
+      {7, 11, 130, 0, 8, 0, 0},  // g: ink extends below the baseline
+      {3, 3, 0, 0, 10, 0, 0},    // combining acute accent
+  };
+  static const EpdUnicodeInterval intervals[] = {
+      {0x20, 0x20, 0}, {0x61, 0x61, 1}, {0x67, 0x67, 2}, {0x0301, 0x0301, 3}};
+  EpdFontData data = kTestFontData;
+  data.glyph = glyphs;
+  data.intervals = intervals;
+  data.intervalCount = 4;
+  EpdFont font(&data);
+  EpdFontFamily family(&font);
+  int width = 0, height = 0, minY = 0, maxY = 0;
+
+  family.getTextDimensions(" a ", &width, &height, EpdFontFamily::REGULAR, &minY, &maxY);
+  ASSERT_EQ(minY, 2);  // Blank spaces must not extend the ink to the baseline.
+  ASSERT_EQ(maxY, 8);
+  family.getTextDimensions("ag", &width, &height, EpdFontFamily::REGULAR, &minY, &maxY);
+  ASSERT_EQ(minY, -3);
+  ASSERT_EQ(maxY, 8);
+  family.getTextDimensions("a\xcc\x81", &width, &height, EpdFontFamily::REGULAR, &minY, &maxY);
+  ASSERT_EQ(minY, 2);
+  ASSERT_EQ(maxY, 12);  // The raised accent sits one pixel above the base letter.
+  family.getTextDimensions("", &width, &height, EpdFontFamily::REGULAR, &minY, &maxY);
+  ASSERT_EQ(minY, 0);
+  ASSERT_EQ(maxY, 0);
   PASS();
 }
 
@@ -505,6 +536,7 @@ int main() {
   testNullGlyphAdvancePreserved();
   testFamilyMissingGlyphUsesReplacementFallback();
   testFamilySpaceGlyphsStayBlank();
+  testFamilyInkBounds();
   testHeightCalculation();
 
   printf("\n=== Results: %d passed, %d failed ===\n", testsPassed, testsFailed);

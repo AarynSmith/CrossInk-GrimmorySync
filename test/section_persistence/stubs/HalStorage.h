@@ -15,9 +15,12 @@
 using oflag_t = uint8_t;
 inline constexpr oflag_t O_RDONLY = 0;
 inline constexpr oflag_t O_RDWR = 1;
+inline constexpr oflag_t O_CREAT = 2;
 
 struct HostFileData {
   std::vector<uint8_t> bytes;
+  size_t reads = 0;
+  size_t seeks = 0;
   size_t failAt = std::numeric_limits<size_t>::max();
 };
 
@@ -34,6 +37,7 @@ class HalFile : public Print {
 
   int read(void* output, const size_t length) {
     if (!data_) return 0;
+    ++data_->reads;
     const size_t readable = std::min(length, data_->bytes.size() - std::min(cursor_, data_->bytes.size()));
     if (readable > 0) std::copy_n(data_->bytes.data() + cursor_, readable, static_cast<uint8_t*>(output));
     cursor_ += readable;
@@ -42,6 +46,7 @@ class HalFile : public Print {
 
   bool seek(const size_t position) {
     if (!data_ || position > data_->bytes.size()) return false;
+    ++data_->seeks;
     cursor_ = position;
     return true;
   }
@@ -81,11 +86,31 @@ class HalStorage {
     return storage;
   }
 
-  void reset() { files_.clear(); }
+  void reset() {
+    files_.clear();
+    writeOpens = removes = renames = 0;
+    failWrite = false;
+    failRenameFrom.clear();
+  }
+  size_t writeOpens = 0;
+  size_t removes = 0;
+  size_t renames = 0;
+  bool failWrite = false;
+  std::string failRenameFrom;
+  size_t reads(const std::string& path) const { return files_.at(path)->reads; }
+  size_t seeks(const std::string& path) const { return files_.at(path)->seeks; }
   bool mkdir(const char*, bool = true) { return true; }
   bool exists(const char* path) const { return files_.contains(path); }
-  bool remove(const char* path) { return files_.erase(path) > 0; }
+  bool remove(const char* path) {
+    ++removes;
+    return files_.erase(path) > 0;
+  }
   bool rename(const char* from, const char* to) {
+    ++renames;
+    if (failRenameFrom == from) {
+      failRenameFrom.clear();
+      return false;
+    }
     const auto found = files_.find(from);
     if (found == files_.end() || files_.contains(to)) return false;
     files_[to] = found->second;
@@ -93,8 +118,14 @@ class HalStorage {
     return true;
   }
 
-  HalFile open(const char* path, oflag_t) {
+  HalFile open(const char* path, oflag_t flags) {
+    if (!files_.contains(path) && (flags & O_CREAT)) files_[path] = std::make_shared<HostFileData>();
     const auto found = files_.find(path);
+    if (found != files_.end() && (flags & O_RDWR)) {
+      ++writeOpens;
+      found->second->failAt = failWrite ? 0 : std::numeric_limits<size_t>::max();
+      failWrite = false;
+    }
     return found == files_.end() ? HalFile{} : HalFile(found->second);
   }
   bool openFileForRead(const char*, const std::string& path, HalFile& file) {
@@ -102,7 +133,12 @@ class HalStorage {
     return static_cast<bool>(file);
   }
   bool openFileForWrite(const char*, const std::string& path, HalFile& file) {
+    ++writeOpens;
     auto data = std::make_shared<HostFileData>();
+    if (failWrite) {
+      data->failAt = 0;
+      failWrite = false;
+    }
     files_[path] = data;
     file = HalFile(std::move(data));
     return true;

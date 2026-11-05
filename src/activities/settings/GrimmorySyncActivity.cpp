@@ -290,7 +290,7 @@ void GrimmorySyncActivity::render(RenderLock&&) {
     renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_PROGRESS_FOUND), true, EpdFontFamily::BOLD);
 
     char remoteLine[64];
-    snprintf(remoteLine, sizeof(remoteLine), "%s %.1f%%", tr(STR_REMOTE_LABEL), (double)progressRemotePercent);
+    snprintf(remoteLine, sizeof(remoteLine), "%s: %.1f%%", tr(STR_SYNC_REMOTE_TITLE), (double)progressRemotePercent);
     renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, remoteLine);
     if (!progressRemoteDevice.empty()) {
       char deviceLine[64];

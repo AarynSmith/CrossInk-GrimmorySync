@@ -14,8 +14,11 @@ enum class NetworkBootTarget : uint32_t {
   KOREADER_AUTH = 5,
   FILE_TRANSFER = 6,
   MANAGE_FONTS = 7,
-  GRIMMORY_SYNC = 8,
-  GRIMMORY_SHELF_SELECT = 9,
+  DOWNLOAD_ASSETS = 8,
+  // GrimmorySync fork targets. Only live across one reboot (RTC_NOINIT), so the
+  // values are not persisted; kept well above upstream's range to avoid collisions.
+  GRIMMORY_SYNC = 100,
+  GRIMMORY_SHELF_SELECT = 101,
 };
 
 constexpr bool isNetworkBootTargetValue(const uint32_t value) {
@@ -26,6 +29,7 @@ constexpr bool isNetworkBootTargetValue(const uint32_t value) {
     case NetworkBootTarget::KOREADER_AUTH:
     case NetworkBootTarget::FILE_TRANSFER:
     case NetworkBootTarget::MANAGE_FONTS:
+    case NetworkBootTarget::DOWNLOAD_ASSETS:
     case NetworkBootTarget::GRIMMORY_SYNC:
     case NetworkBootTarget::GRIMMORY_SHELF_SELECT:
       return true;
@@ -39,6 +43,7 @@ static_assert(isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::
                   isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::KOREADER_AUTH)) &&
                   isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::FILE_TRANSFER)) &&
                   isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::MANAGE_FONTS)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::DOWNLOAD_ASSETS)) &&
                   isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::GRIMMORY_SYNC)) &&
                   isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::GRIMMORY_SHELF_SELECT)),
               "Every network boot target must pass RTC target validation");

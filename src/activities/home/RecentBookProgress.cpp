@@ -11,11 +11,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "CrossPointSettings.h"
 #include "RecentBooksStore.h"
 #include "activities/reader/EpubReaderUtils.h"
+#include "util/FileContentEquals.h"
 #include "util/ProgressFormat.h"
 
 namespace {
@@ -23,7 +25,7 @@ constexpr uint32_t EPUB_PERCENT_CACHE_MAGIC = 0x45505250;  // "EPRP"
 constexpr uint8_t EPUB_PERCENT_CACHE_VERSION = 1;
 constexpr char EPUB_PERCENT_CACHE_FILE[] = "/progress_percent.bin";
 constexpr uint32_t TXT_CACHE_MAGIC = 0x54585449;  // "TXTI"
-constexpr uint8_t TXT_CACHE_VERSION = 4;
+constexpr uint8_t TXT_CACHE_VERSION = 5;
 
 float clampProgressPercent(const float progress) { return std::clamp(progress, 0.0f, 100.0f); }
 
@@ -60,15 +62,22 @@ void saveCachedEpubPercentToCachePath(const std::string& cachePath, const float 
   const float clamped = clampProgressPercent(progress);
   const uint16_t basisPoints = static_cast<uint16_t>((clamped * 100.0f) + 0.5f);
 
+  // Keep the existing packed seven-byte format, without struct padding.
+  uint8_t data[sizeof(EPUB_PERCENT_CACHE_MAGIC) + sizeof(EPUB_PERCENT_CACHE_VERSION) + sizeof(basisPoints)];
+  memcpy(data, &EPUB_PERCENT_CACHE_MAGIC, sizeof(EPUB_PERCENT_CACHE_MAGIC));
+  data[sizeof(EPUB_PERCENT_CACHE_MAGIC)] = EPUB_PERCENT_CACHE_VERSION;
+  memcpy(data + sizeof(EPUB_PERCENT_CACHE_MAGIC) + sizeof(EPUB_PERCENT_CACHE_VERSION), &basisPoints,
+         sizeof(basisPoints));
+  const std::string path = epubPercentCachePath(cachePath);
+  if (fileContentEquals("RBPR", path.c_str(), data, sizeof(data))) return;
+
   FsFile file;
-  if (!Storage.openFileForWrite("RBPR", epubPercentCachePath(cachePath), file)) {
+  if (!Storage.openFileForWrite("RBPR", path, file)) {
     LOG_ERR("RBPR", "failed to open EPUB percent cache for write: %s", cachePath.c_str());
     return;
   }
 
-  const bool writeOk = serialization::tryWritePod(file, EPUB_PERCENT_CACHE_MAGIC) &&
-                       serialization::tryWritePod(file, EPUB_PERCENT_CACHE_VERSION) &&
-                       serialization::tryWritePod(file, basisPoints) && file.sync();
+  const bool writeOk = file.write(data, sizeof(data)) == sizeof(data) && file.sync();
   file.close();
   if (!writeOk) {
     LOG_ERR("RBPR", "failed to write EPUB percent cache: %s", cachePath.c_str());
@@ -77,8 +86,7 @@ void saveCachedEpubPercentToCachePath(const std::string& cachePath, const float 
 
 float loadEpubSizeProgressPercentFromCachePath(const std::string& cachePath) {
   EpubReaderUtils::Progress progress;
-  if (!EpubReaderUtils::readProgressFile("RBPR", cachePath + "/progress.bin", progress) &&
-      !EpubReaderUtils::readProgressFile("RBPR", cachePath + "/progress.bin.bak", progress)) {
+  if (!EpubReaderUtils::loadProgressPath(cachePath + "/progress.bin", progress, "RBPR")) {
     return -1.0f;
   }
   if (!progress.hasPageCount || progress.pageCount <= 0) {
@@ -109,7 +117,7 @@ float loadEpubSizeProgressPercentFromCachePath(const std::string& cachePath) {
         static_cast<float>(prevChapterSize) + (static_cast<float>(currentChapterSize) * chapterProgress);
     progressPercent = clampProgressPercent((totalProgress / static_cast<float>(bookSize)) * 100.0f);
   }
-  saveCachedEpubPercentToCachePath(cachePath, progressPercent);
+  // Browsing computes a missing percentage in memory; the reader persists it on save.
   return progressPercent;
 }
 
@@ -131,7 +139,7 @@ float loadEpubProgressPercent(const RecentBook& book) {
   const float chapterProgress = static_cast<float>(progress.pageNumber + 1) / static_cast<float>(progress.pageCount);
   const float progressPercent =
       clampProgressPercent(epub.calculateProgress(progress.spineIndex, chapterProgress) * 100.0f);
-  saveCachedEpubPercentToCachePath(epub.getCachePath(), progressPercent);
+  // Leave percentage-cache writes to the reader.
   return progressPercent;
 }
 
@@ -190,6 +198,7 @@ float loadTxtProgressPercent(const RecentBook& book) {
   uint32_t magic = 0;
   uint8_t version = 0;
   uint32_t fileSize = 0;
+  int8_t characterSpacing = 0;
   int32_t cachedWidth = 0;
   int32_t cachedLines = 0;
   int32_t fontId = 0;
@@ -199,14 +208,16 @@ float loadTxtProgressPercent(const RecentBook& book) {
   uint32_t totalPages = 0;
   const bool readOk =
       serialization::tryReadPod(indexFile, magic) && serialization::tryReadPod(indexFile, version) &&
-      serialization::tryReadPod(indexFile, fileSize) && serialization::tryReadPod(indexFile, cachedWidth) &&
-      serialization::tryReadPod(indexFile, cachedLines) && serialization::tryReadPod(indexFile, fontId) &&
-      serialization::tryReadPod(indexFile, verticalMargin) && serialization::tryReadPod(indexFile, horizontalMargin) &&
-      serialization::tryReadPod(indexFile, alignment) && serialization::tryReadPod(indexFile, totalPages);
+      serialization::tryReadPod(indexFile, fileSize) && serialization::tryReadPod(indexFile, characterSpacing) &&
+      serialization::tryReadPod(indexFile, cachedWidth) && serialization::tryReadPod(indexFile, cachedLines) &&
+      serialization::tryReadPod(indexFile, fontId) && serialization::tryReadPod(indexFile, verticalMargin) &&
+      serialization::tryReadPod(indexFile, horizontalMargin) && serialization::tryReadPod(indexFile, alignment) &&
+      serialization::tryReadPod(indexFile, totalPages);
   indexFile.close();
   if (!readOk) {
     return -1.0f;
   }
+  (void)characterSpacing;
   (void)cachedWidth;
   (void)cachedLines;
   (void)fontId;

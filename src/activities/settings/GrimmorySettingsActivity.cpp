@@ -185,9 +185,9 @@ void GrimmorySettingsActivity::buildListScreen(UiApp::ScreenType& screen) {
     } else if (i == 2) {
       values[i] = GRIMMORY_STORE.getPassword().empty() ? tr(STR_NOT_SET) : "******";
     } else if (i == 3) {
-      values[i] = GRIMMORY_STORE.getSyncStatsEnabled() ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+      values[i] = GRIMMORY_STORE.getSyncStatsEnabled() ? tr(STR_ON) : tr(STR_OFF);
     } else if (i == 4) {
-      values[i] = GRIMMORY_STORE.getSyncShelvesEnabled() ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+      values[i] = GRIMMORY_STORE.getSyncShelvesEnabled() ? tr(STR_ON) : tr(STR_OFF);
     } else if (i == 5) {
       values[i] =
           GRIMMORY_STORE.getTargetShelfId() < 0 ? tr(STR_GRIMMORY_ALL_SHELVES) : GRIMMORY_STORE.getTargetShelfName();
