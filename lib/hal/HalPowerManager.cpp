@@ -11,8 +11,11 @@
 
 #include "HalGPIO.h"
 
-#if FREEINK_DEVICE_PICCO
+#if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
 #include <HalFrontlight.h>
+#endif
+
+#if FREEINK_DEVICE_PICCO
 #include <driver/gpio.h>
 #include <esp_attr.h>
 #include <esp_rtc_time.h>
@@ -95,6 +98,14 @@ bool HalPowerManager::updateBatteryCalibration() {
   return batteryCalibrationPending;
 }
 
+// Called before releasing a power lock. This never resets the auto-sleep timer.
+void HalPowerManager::deferPowerSaving(uint32_t durationMs) {
+  xSemaphoreTake(modeMutex, portMAX_DELAY);
+  graceStartedMs = millis();
+  graceDurationMs = durationMs;
+  xSemaphoreGive(modeMutex);
+}
+
 void HalPowerManager::setPowerSaving(bool enabled) {
   if (normalFreq <= 0) {
     return;  // invalid state
@@ -110,7 +121,8 @@ void HalPowerManager::setPowerSaving(bool enabled) {
     enabled = false;
   }
 
-  const bool locked = lockCount > 0;
+  if (graceDurationMs && static_cast<uint32_t>(millis() - graceStartedMs) >= graceDurationMs) graceDurationMs = 0;
+  const bool locked = lockCount > 0 || graceDurationMs != 0;
 
   if (!locked && enabled && !isLowPower) {
     LOG_DBG("PWR", "Going to low-power mode");
@@ -143,7 +155,8 @@ void HalPowerManager::setPowerSaving(bool enabled) {
 }
 
 void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
-#if FREEINK_DEVICE_PICCO
+#if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
+  // The light and touch share I2C. Turn the light off before touch releases it.
   Frontlight.setOn(false);
   if (!gpio.prepareForDeepSleep()) LOG_ERR("PWR", "Touch sleep preparation failed");
 #endif
@@ -210,7 +223,8 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
 }
 
 #if FREEINK_DEVICE_PICCO
-bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio) const {
+bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(void*, bool, uint16_t), void* context,
+                                          void (*afterPoll)(void*, const ChargerStatus&)) const {
   if (!gpio.isUsbConnected()) return false;
   disableWiFiBeforeDeepSleep();
   const auto powerPin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
@@ -223,7 +237,27 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio) const {
   // Ignore the press that requested sleep. Picco Power is active-low.
   while (digitalRead(powerPin) == LOW) delay(10);
   LOG_INF("PWR", "USB power present, holding sleep screen");
+  unsigned long lastStatusMs = 0;
+  bool firstPoll = true;
+  int lastPercent = -1;
+  bool lastCharging = false;
+  const BatteryMonitor battery;
   while (gpio.isUsbConnected()) {
+    const auto now = millis();
+    if ((onStatus || afterPoll) && (firstPoll || now - lastStatusMs >= BATTERY_POLL_MS)) {
+      firstPoll = false;
+      lastStatusMs = now;
+      const uint16_t percent = onStatus ? getBatteryPercentage() : 0;
+      const auto status = battery.readStatus();
+      // USB presence is not active charging; omit the bolt on unknown status.
+      const bool charging = status.chargingKnown && status.charging;
+      if (onStatus && (percent != lastPercent || charging != lastCharging)) {
+        lastPercent = percent;
+        lastCharging = charging;
+        onStatus(context, charging, percent);
+      }
+      if (afterPoll) afterPoll(context, status);
+    }
     if (canLightSleep) {
       esp_sleep_enable_timer_wakeup(30ULL * 1000 * 1000);
       gpio_wakeup_enable(powerPin, GPIO_INTR_LOW_LEVEL);
@@ -277,6 +311,14 @@ uint16_t HalPowerManager::getPiccoBatteryPercentage() const {
 }
 #endif
 
+bool HalPowerManager::readBatteryPercentage(uint16_t& percent) const {
+#if FREEINK_DEVICE_PICCO
+  const BatterySampleLock lock(modeMutex);
+#endif
+  static const BatteryMonitor battery;
+  return battery.readPercentageChecked(percent);
+}
+
 uint16_t HalPowerManager::getBatteryPercentage() const {
 #if FREEINK_DEVICE_PICCO
   return getPiccoBatteryPercentage();
@@ -311,7 +353,7 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
 }
 
 #if CROSSINK_BATTERY_DIAG_LOG
-bool HalPowerManager::getBatteryDiagnostics(BatteryDiagnostics& out) const {
+bool HalPowerManager::getBatteryDiagnostics(BatteryDiagnostics& out, const ChargerStatus* observed) const {
 #if FREEINK_DEVICE_PICCO
   const BatterySampleLock lock(modeMutex);
 #endif
@@ -319,7 +361,7 @@ bool HalPowerManager::getBatteryDiagnostics(BatteryDiagnostics& out) const {
   // resolved once HalGPIO::begin() has run the X3/X4 probe, so a file-scope
   // instance could be constructed against an unresolved profile.
   static const BatteryMonitor battery;
-  const BatteryMonitor::Status status = battery.readStatus();
+  const auto status = observed ? *observed : battery.readStatus();
   if (!status.supported) {
     LOG_ERR("PWR", "Battery diagnostics unsupported on this board");
     return false;

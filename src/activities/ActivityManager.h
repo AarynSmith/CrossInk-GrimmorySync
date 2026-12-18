@@ -14,6 +14,7 @@
 #include "CrossPointSettings.h"
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
+#include "activities/reader/BookLoadingFeedback.h"
 #include "util/QuickLockTrigger.h"
 #include "util/ScreenshotInfo.h"
 
@@ -24,8 +25,27 @@ struct portMUX_TYPE {};
   }
 #endif
 
+enum class SleepTrigger : uint8_t { PowerButton, Timeout, CableBoot };
+
+struct SleepRequest {
+  SleepTrigger trigger = SleepTrigger::PowerButton;
+  bool hasSavedPage = false;
+
+  bool isCableBoot() const { return trigger == SleepTrigger::CableBoot; }
+  bool allowsTimeoutQuickResume() const { return trigger == SleepTrigger::Timeout || hasSavedPage; }
+};
+
+struct SleepSyncBook {
+  std::string path;
+  bool progressSafe = false;
+  bool pluginJoinAttempted = false;
+};
+
+enum class StrId : uint16_t;
+
 class Activity;    // forward declaration
 class RenderLock;  // forward declaration
+class ChargingBookPreparation;
 
 #if CROSSINK_APP_CAP_TOUCH
 struct LiveLightSwipeState {
@@ -80,6 +100,9 @@ class ActivityManager {
 #endif
 
   void exitActivity(const RenderLock& lock);
+  // Apply navigation and render requests without polling the outgoing activity.
+  void processPendingActivities();
+  bool prepareSleepPlugins(bool quickResume, bool fromReaderOrHome, bool& attemptedJoin);
 
   // Pending activity to be launched on next loop iteration
   std::unique_ptr<Activity> pendingActivity;
@@ -107,10 +130,17 @@ class ActivityManager {
 
   // Task to render and display the activity
   TaskHandle_t renderTaskHandle = nullptr;
+  bool hasReaderRenderStack = false;
+  enum RenderWork : uint8_t { FullRender = 1, IdleRender = 2 };
+  std::atomic<uint8_t> queuedRenderWork{0};
+  void notifyRenderTask(RenderWork work);
   // Guarded by RenderLock. Entry may explicitly render a ready loading screen
   // with requestUpdateAndWait(), but stale/asynchronous notifications must wait.
   bool enteringActivity = false;
   bool entryRenderRequested = false;
+#if CROSSINK_APP_CAP_TOUCH
+  bool touchHardwareAvailable = false;
+#endif
   void enterCurrentActivity();
   static void renderTaskTrampoline(void* param);
   [[noreturn]] virtual void renderTaskLoop();
@@ -140,22 +170,25 @@ class ActivityManager {
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)
       : renderer(renderer), mappedInput(mappedInput), renderingMutex(xSemaphoreCreateMutex()) {
-    assert(renderingMutex != nullptr && "Failed to create rendering mutex");
+    assert(renderingMutex != nullptr);
     stackActivities.reserve(10);
   }
   ~ActivityManager() { assert(false); /* should never be called */ };
 
-  void begin(uint32_t renderTaskStackBytes = 16384);
-  void loop();
+  // Scalable-font rasterization also uses the S3 render task stack.
+  static constexpr uint32_t ReaderRenderStackBytes = FREEINK_MCU_S3 ? 24576 : 16384;
+  void begin(uint32_t renderTaskStackBytes = ReaderRenderStackBytes);
+  void loop(bool isolatedInput = false);
+  bool paintUsableBootScreen();
 
   // Will replace currentActivity and drop all activities on stack
   void replaceActivity(std::unique_ptr<Activity>&& newActivity);
 
   // goTo... functions are convenient wrapper for replaceActivity()
   void goToFileTransfer(std::string returnBookPath = {});
-  void goToCalibreWireless(const std::string& returnBookPath = {});
-  void goToJoinNetworkFileTransfer(const std::string& returnBookPath = {});
-  void goToHotspotFileTransfer(const std::string& returnBookPath = {});
+  static void goToCalibreWireless(const std::string& returnBookPath = {});
+  static void goToJoinNetworkFileTransfer(const std::string& returnBookPath = {});
+  static void goToHotspotFileTransfer(const std::string& returnBookPath = {});
   void goToUsbDrive();
   bool resumeFileTransferFromNetworkBoot(uint32_t payload);
   void goToNearbyStatsSync();
@@ -167,15 +200,18 @@ class ActivityManager {
   void goToFileBrowser(std::string path = {});
   void goToLibrary();
   void goToBrowser();
-  void goToPlugins();
+  bool goToPlugins(bool networkBootReady = false);
   bool goToOpdsServer(uint32_t serverIndex, bool networkBootReady = false);
   void goToReader(std::string path, bool suppressBackRelease = false, bool allowFastInitialRefresh = false,
-                  bool cleanImageBaseOnEntry = false, bool keepWakeFrame = false);
+                  bool cleanImageBaseOnEntry = false, ReaderOpeningNotice notice = ReaderOpeningNotice::Delayed,
+                  bool fromBookSelection = false);
+  void goToSelectedBook(std::string path);
   void goToReaderAndRunMenuAction(std::string path, uint8_t action);
-  void preparePluginSleep();
-  void goToSleep(bool fromTimeout = false);
+  // Returns true only when sleep rendered a known complete B/W frame.
+  bool goToSleep(SleepRequest request = {}, ChargingBookPreparation* preparation = nullptr,
+                 SleepSyncBook* syncBook = nullptr, void (*beforePreparation)(const SleepSyncBook&) = nullptr);
   void goToBoot();
-  void goToFullScreenMessage(std::string message, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
+  void goToFullScreenMessage(StrId title, StrId message);
   void goToCrashReport();
   void goHome(HomeMenuItem initialMenuItem = HomeMenuItem::NONE,
               HalDisplay::RefreshMode initialRefreshMode = HalDisplay::FAST_REFRESH);
@@ -201,6 +237,8 @@ class ActivityManager {
   // gestures until it is dismissed.
   bool blocksGlobalInput() const;
   bool isHomeActivity() const;
+  bool canSyncOpenEpubOverUsb() const;
+  bool closeOpenEpubForUsbSync(std::string& path);
   bool isReaderActivity() const;
   bool openReaderSettingsForTouchscreenEscapeHatch();
   bool handleHomeButtonBackOrHome();
@@ -213,6 +251,9 @@ class ActivityManager {
 #endif
   bool isCurrentActivity(const Activity* activity) const { return currentActivity.get() == activity; }
   bool canSnapshotForSleepOverlay() const;
+  bool canUpdateBackdropInPlace() const {
+    return !restoredActivityNeedsRender && !requestedUpdate && !(queuedRenderWork.load() & FullRender);
+  }
   bool requestManualReaderRefresh();
   bool handleShortcutAction(CrossPointSettings::SHORT_PWRBTN action);
   bool handleQuickLockUnlock(QuickLockTrigger trigger);
@@ -229,6 +270,7 @@ class ActivityManager {
   // If immediate is true, the update will be triggered immediately.
   // Otherwise, it will be deferred until the end of the current loop iteration.
   void requestUpdate(bool immediate = false);
+  void requestIdleRender() { notifyRenderTask(IdleRender); }
 
   // Main-loop only, without RenderLock: restore the reader pixels covered by
   // a dismissed popup inside a partial-screen overlay.

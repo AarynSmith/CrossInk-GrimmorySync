@@ -13,6 +13,7 @@
 #include "LibraryFileTypes.h"
 #include "LibraryIndexFile.h"
 #include "LibraryMetadataCache.h"
+#include "LibraryScanPolicy.h"
 #include "LibrarySort.h"
 #include "LibraryText.h"
 #include "Memory.h"
@@ -179,6 +180,38 @@ TEST_F(LibraryBuilderTest, PreviousScanPolicyRebuildPreservesArrivalAndSourceFil
   EXPECT_TRUE(preservedCacheClears.empty());
 }
 
+TEST_F(LibraryBuilderTest, DevelopmentVersionEightRebuildPreservesArrivalHistory) {
+  initial();
+  auto& bytes = fake::files[INDEX]->bytes;
+  ClixHeader header{};
+  std::memcpy(&header, bytes.data(), sizeof(header));
+  header.formatVersion = 8;
+  header.nextFirstSeen = 100 + header.bookCount;
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  for (uint16_t i = 0; i < header.bookCount; ++i) {
+    const uint16_t firstSeen = 100 + i;
+    std::memcpy(bytes.data() + recordOffset(header, i) + offsetof(ClixRecord, firstSeen), &firstSeen,
+                sizeof(firstSeen));
+  }
+  LibraryIndexFile before;
+  ASSERT_FALSE(before.open(INDEX));
+  ASSERT_TRUE(before.openForReconciliation(INDEX));
+  ClixRecord original{};
+  ASSERT_TRUE(recordAtPath(before, "/a.epub", original));
+  before.close();
+
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true));
+  EXPECT_TRUE(stats.indexReplaced);
+  EXPECT_EQ(stats.metadataReused, 2u);
+  LibraryIndexFile after;
+  ASSERT_TRUE(after.open(INDEX));
+  EXPECT_EQ(after.header().formatVersion, CLIX_FORMAT_VERSION);
+  EXPECT_EQ(after.header().nextFirstSeen, header.nextFirstSeen);
+  ClixRecord rebuilt{};
+  ASSERT_TRUE(recordAtPath(after, "/a.epub", rebuilt));
+  EXPECT_EQ(rebuilt.firstSeen, original.firstSeen);
+}
+
 TEST_F(LibraryBuilderTest, UnchangedRebuildReusesMetadataAndDoesNotReplaceIndex) {
   initial();
   const auto old = fake::files[INDEX]->bytes;
@@ -244,7 +277,7 @@ TEST_F(LibraryBuilderTest, FolderHeavyUnchangedReconciliationIoScalesLinearly) {
   EXPECT_LT(largeIo, smallIo * 3u);
 }
 
-TEST_F(LibraryBuilderTest, DirectoryEntriesAreEnumeratedOnce) {
+TEST_F(LibraryBuilderTest, DirectoryEntriesAreEnumeratedOnceWithoutReopening) {
   fake::add("/folder/c.txt");
 
   ASSERT_TRUE(buildLibraryIndex("/", stats, false));
@@ -253,6 +286,9 @@ TEST_F(LibraryBuilderTest, DirectoryEntriesAreEnumeratedOnce) {
   EXPECT_EQ(fake::directoryEntriesByPath["/b.epub"], 1u);
   EXPECT_EQ(fake::directoryEntriesByPath["/folder"], 1u);
   EXPECT_EQ(fake::directoryEntriesByPath["/folder/c.txt"], 1u);
+  EXPECT_EQ(fake::directoryOpensByPath.size(), 1u);
+  EXPECT_EQ(fake::directoryOpensByPath["/"], 1u);
+  EXPECT_EQ(fake::directorySeeks, 0u);
 }
 
 TEST_F(LibraryBuilderTest, FileTypesKeepMarkdownSeparateAndIncludeXtch) {
@@ -269,14 +305,66 @@ TEST_F(LibraryBuilderTest, FileTypesKeepMarkdownSeparateAndIncludeXtch) {
   EXPECT_TRUE(recordAtPath(index, "/graphic.xtch", record));
 }
 
-TEST_F(LibraryBuilderTest, DirectoryResumeFailureRetainsPreviousIndex) {
+TEST_F(LibraryBuilderTest, WideDirectoryTreeOpensOnlyTheRootByPath) {
+  fake::reset();
+  constexpr unsigned FolderCount = 128;
+  for (unsigned i = 0; i < FolderCount; i++) fake::add("/" + numbered("folder", i) + "/book.txt");
+
+  ASSERT_TRUE(buildLibraryIndex("/", stats, false));
+  EXPECT_EQ(stats.books, FolderCount);
+  EXPECT_EQ(fake::directoryOpensByPath.size(), 1u);
+  EXPECT_EQ(fake::directoryOpensByPath["/"], 1u);
+  EXPECT_EQ(fake::directorySeeks, 0u);
+}
+
+TEST_F(LibraryBuilderTest, TrimmedDirectoryUsesTheSamePathLookupAsTheReader) {
+  fake::add("/books./unreachable.txt");
+  fake::add("/books/reachable.txt");
+  fake::directoryLookupAliases["/books."] = "/books";
+
+  ASSERT_TRUE(buildLibraryIndex("/", stats, false));
+  EXPECT_EQ(fake::directoryOpensByPath["/books."], 1u);
+  EXPECT_EQ(fake::directoryEntriesByPath["/books./unreachable.txt"], 0u);
+  LibraryIndexFile index;
+  ASSERT_TRUE(index.open(INDEX));
+  ClixRecord record{};
+  EXPECT_TRUE(recordAtPath(index, "/books./reachable.txt", record));
+}
+
+TEST_F(LibraryBuilderTest, TrimmedDirectoryOpenFailureRetainsPreviousIndex) {
   initial();
   const auto old = fake::files[INDEX]->bytes;
-  fake::add("/aa-folder/c.txt");
-  fake::failDirectorySeek = true;
+  fake::add("/folder./new.txt");
+  fake::failOpenPath = "/folder.";
 
   EXPECT_FALSE(buildLibraryIndex("/", stats, false));
+  EXPECT_TRUE(fake::failureTriggered);
   EXPECT_EQ(fake::files[INDEX]->bytes, old);
+}
+
+TEST_F(LibraryBuilderTest, NestedIterationFailureRetainsPreviousIndex) {
+  initial();
+  const auto old = fake::files[INDEX]->bytes;
+  fake::add("/folder/child/new.txt");
+  fake::failDirectoryIterationPath = "/folder/child";
+
+  EXPECT_FALSE(buildLibraryIndex("/", stats, false));
+  EXPECT_TRUE(fake::failureTriggered);
+  EXPECT_EQ(fake::files[INDEX]->bytes, old);
+}
+
+TEST_F(LibraryBuilderTest, DirectoryReusePreservesDepthLimit) {
+  std::string path;
+  for (int level = 0; level < LIBRARY_MAX_DEPTH; ++level) path += "/folder";
+  fake::add(path + "/included.txt");
+  fake::add(path + "/one-too-deep/excluded.txt");
+
+  ASSERT_TRUE(buildLibraryIndex("/", stats, false));
+  LibraryIndexFile index;
+  ASSERT_TRUE(index.open(INDEX));
+  ClixRecord record{};
+  EXPECT_TRUE(recordAtPath(index, path + "/included.txt", record));
+  EXPECT_FALSE(recordAtPath(index, path + "/one-too-deep/excluded.txt", record));
 }
 
 TEST_F(LibraryBuilderTest, DirectoryIterationFailureRetainsPreviousIndex) {
@@ -1641,4 +1729,135 @@ TEST_F(LibraryBuilderTest, VersionSixSeriesMetadataIsReparsedIncludingPersistent
   std::string series;
   ASSERT_TRUE(after.readSeries(rebuilt, series));
   EXPECT_EQ(series, "Correct series");
+}
+
+TEST_F(LibraryBuilderTest, RootResourceDirectoriesArePrunedButNestedBooksRemain) {
+  for (const char* folder : {"fonts", "Dictionaries", "PLUGINS", "sleep", "Sleep-Overlay"}) {
+    const std::string path = std::string("/") + folder + "/license.txt";
+    fake::add(path);
+    fake::add(std::string("/Books/") + folder + "/book.txt");
+  }
+  fake::add("/fonts-archive/book.txt");
+  fake::add("/sleep.txt");
+  initial();
+  LibraryIndexFile index;
+  ASSERT_TRUE(index.open(INDEX));
+  EXPECT_EQ(index.bookCount(), 9u);
+  ClixRecord record{};
+  for (const char* folder : {"fonts", "Dictionaries", "PLUGINS", "sleep", "Sleep-Overlay"}) {
+    const std::string path = std::string("/") + folder + "/license.txt";
+    EXPECT_FALSE(recordAtPath(index, path, record));
+    EXPECT_TRUE(fake::files.count(path));
+    EXPECT_EQ(fake::directoryEntriesByPath[path], 0u);
+    EXPECT_TRUE(recordAtPath(index, std::string("/Books/") + folder + "/book.txt", record));
+  }
+}
+
+TEST_F(LibraryBuilderTest, PreviousResourceScanPolicyReconcilesWithoutDeletingSources) {
+  fake::add("/xonts/license.txt");
+  initial();
+  auto& bytes = fake::files[INDEX]->bytes;
+  const std::string oldFolder = "/xonts";
+  auto folder = std::search(bytes.begin(), bytes.end(), oldFolder.begin(), oldFolder.end());
+  ASSERT_NE(folder, bytes.end());
+  *(folder + 1) = 'f';
+  bytes[offsetof(ClixHeader, formatVersion)] = 8;
+  for (const char* suffix : {"", "/license.txt"}) {
+    const std::string oldPath = oldFolder + suffix;
+    fake::files[std::string("/fonts") + suffix] = fake::files[oldPath];
+    fake::files.erase(oldPath);
+  }
+  LibraryIndexFile index;
+  ASSERT_FALSE(index.open(INDEX));
+  ASSERT_TRUE(index.openForReconciliation(INDEX));
+  index.close();
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true));
+  EXPECT_TRUE(stats.indexReplaced);
+  EXPECT_EQ(stats.removed, 1u);
+  ASSERT_TRUE(index.open(INDEX));
+  EXPECT_EQ(index.bookCount(), 2u);
+  EXPECT_TRUE(fake::files.count("/fonts/license.txt"));
+  EXPECT_TRUE(preservedCacheClears.empty());
+}
+
+TEST_F(LibraryBuilderTest, ResourcePolicyHandlesRootAliasesAndExplicitSubroots) {
+  for (const char* prefix : {"/", "", "./", "/./", "//", "././"}) {
+    EXPECT_TRUE(isLibraryResourceDirectory(std::string(prefix) + "FoNtS/nested"));
+    EXPECT_FALSE(isLibraryResourceDirectory(std::string(prefix) + "Books/fonts"));
+    EXPECT_FALSE(isLibraryResourceDirectory(std::string(prefix) + "fonts-archive"));
+  }
+  fake::add("/fonts/license.txt");
+  ASSERT_TRUE(buildLibraryIndex("/fonts", stats, false));
+  LibraryIndexFile index;
+  ASSERT_TRUE(index.open(INDEX));
+  EXPECT_EQ(index.bookCount(), 0u);
+  index.close();
+  ASSERT_TRUE(buildLibraryIndex("./", stats, false));
+  ASSERT_TRUE(index.open(INDEX));
+  EXPECT_EQ(index.bookCount(), 2u);
+}
+
+TEST_F(LibraryBuilderTest, GeneratedReportsAreExcludedOnlyAtTheRoot) {
+  for (const char* path : {"/MY CLIPPINGS.TXT", "/cRaSh_RePoRt.TxT", "/books/My Clippings.txt",
+                           "/books/crash_report.txt", "/crash_report-copy.txt", "/Vocabulary.txt"}) {
+    fake::add(path);
+  }
+  initial();
+  LibraryIndexFile index;
+  ASSERT_TRUE(index.open(INDEX));
+  EXPECT_EQ(index.bookCount(), 6u);
+  ClixRecord record{};
+  for (const char* path : {"/MY CLIPPINGS.TXT", "/cRaSh_RePoRt.TxT"}) {
+    EXPECT_FALSE(recordAtPath(index, path, record));
+    EXPECT_TRUE(fake::files.count(path));
+  }
+  EXPECT_TRUE(recordAtPath(index, "/books/My Clippings.txt", record));
+  EXPECT_TRUE(recordAtPath(index, "/books/crash_report.txt", record));
+  EXPECT_TRUE(recordAtPath(index, "/crash_report-copy.txt", record));
+  // Unlike CrossPoint, CrossInk does not generate this file.
+  EXPECT_TRUE(recordAtPath(index, "/Vocabulary.txt", record));
+}
+
+TEST_F(LibraryBuilderTest, PreviousReportScanPolicyRebuildPreservesHistoryAndSourceFiles) {
+  const std::string previousName = "dashl_report.txt";
+  const std::string generatedName = "crash_report.txt";
+  const std::string previousPath = "/" + previousName;
+  const std::string generatedPath = "/" + generatedName;
+  fake::add(previousPath);
+  initial();
+  LibraryIndexFile index;
+  ClixRecord original{};
+  ASSERT_TRUE(index.open(INDEX));
+  ASSERT_TRUE(recordAtPath(index, "/a.epub", original));
+  index.close();
+
+  auto& bytes = fake::files[INDEX]->bytes;
+  const auto name = std::search(bytes.begin(), bytes.end(), previousName.begin(), previousName.end());
+  ASSERT_NE(name, bytes.end());
+  std::copy(generatedName.begin(), generatedName.end(), name);
+  bytes[offsetof(ClixHeader, formatVersion)] = 9;
+  fake::files[generatedPath] = fake::files[previousPath];
+  fake::files.erase(previousPath);
+
+  ASSERT_FALSE(index.open(INDEX));
+  ASSERT_TRUE(index.openForReconciliation(INDEX));
+  index.close();
+  ASSERT_TRUE(buildLibraryIndex("/", stats, true));
+  EXPECT_EQ(stats.removed, 1u);
+  EXPECT_TRUE(stats.indexReplaced);
+  ASSERT_TRUE(index.open(INDEX));
+  EXPECT_EQ(index.bookCount(), 2u);
+  ClixRecord preserved{};
+  ASSERT_TRUE(recordAtPath(index, "/a.epub", preserved));
+  EXPECT_EQ(preserved.firstSeen, original.firstSeen);
+  EXPECT_TRUE(fake::files.count(generatedPath));
+}
+
+TEST_F(LibraryBuilderTest, GeneratedReportPolicyHandlesRootAliasesWithoutMatchingNestedOrSimilarNames) {
+  for (const char* prefix : {"/", "", "./", "/./", "//", "././"}) {
+    EXPECT_TRUE(isRootGeneratedLibraryFile(std::string(prefix) + "My Clippings.TXT"));
+    EXPECT_TRUE(isRootGeneratedLibraryFile(std::string(prefix) + "CRASH_REPORT.txt"));
+    EXPECT_FALSE(isRootGeneratedLibraryFile(std::string(prefix) + "Books/crash_report.txt"));
+    EXPECT_FALSE(isRootGeneratedLibraryFile(std::string(prefix) + "crash_report.txt.bak"));
+  }
 }

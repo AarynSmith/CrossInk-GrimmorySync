@@ -5,6 +5,7 @@ import unittest
 import os
 import re
 import subprocess
+import tempfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,19 @@ class Env(dict):
     def AddBuildMiddleware(self, callback, pattern): self.middleware.append((callback, pattern))
 
 class BuildIdentityTest(unittest.TestCase):
+    def test_default_firmware_version(self):
+        with tempfile.TemporaryDirectory() as project:
+            root = Path(project)
+            (root / "platformio.ini").write_text("[crossink]\nversion = 1.0.0\n")
+            (root / "platformio.local.ini").write_text("[crossink]\nversion = 1.1.0\n")
+            for release, rc, expected in (("", "", "1.1.0"),
+                                          ("v1.2.0", "", "1.2.0"),
+                                          ("v1.2.0", "abc1234", "1.1.0-abc1234-RC")):
+                with self.subTest(release=release, rc=rc), patch.dict(os.environ, {
+                    "CROSSINK_RELEASE_VERSION": release, "CROSSINK_RC_HASH": rc,
+                }):
+                    self.assertEqual(MODULE["get_hardware_version"](project, "default"), expected)
+
     def test_asset_download_channel_overrides_version(self):
         versions = ("", "RC", "1.6.1", "1.6.1-x4-pro", "1.6.1-abc1234-RC",
                     "2.0.0-local-development+abc1234", "2.0.0-RC-local-development+abc1234")
@@ -118,7 +132,7 @@ class BuildIdentityTest(unittest.TestCase):
         globals_ = function.__globals__
         previous = globals_["get_git_short_sha"]
         self.addCleanup(globals_.__setitem__, "get_git_short_sha", previous)
-        for name in ("default", "sticky", "x4-pro", "x4-classic", "debug", "sticky-debug", "x4-pro-debug", "test", "gh_release_rc", "x4-pro-simulator"):
+        for name in ("default", "sticky", "x4-pro", "x4-classic", "eego_a4", "eego_a4-debug", "debug", "sticky-debug", "x4-pro-debug", "test", "gh_release_rc", "x4-pro-simulator"):
             captures = []
             for sha in ("abc1234", "def5678"):
                 globals_["get_git_short_sha"] = lambda _: sha

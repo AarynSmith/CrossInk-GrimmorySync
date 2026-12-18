@@ -220,7 +220,7 @@ size_t zipStreamFillCallback(void* vctx, const uint8_t** data) {
 ZipFileStreamReader::~ZipFileStreamReader() { abort(); }
 
 bool ZipFileStreamReader::begin(const std::string& zipPathIn, const char* filename, const size_t chunkSizeIn,
-                                ZipDirectoryCache* directoryCache) {
+                                ZipDirectoryCache* directoryCache, const bool ownedVerifiedStream) {
   abort();
   if (!filename || filename[0] == '\0' || chunkSizeIn == 0) {
     return false;
@@ -231,7 +231,7 @@ bool ZipFileStreamReader::begin(const std::string& zipPathIn, const char* filena
   if (!zipOpen) return false;
 
   ZipFile::FileStatSlim fileStat = {};
-  if (!zip.loadFileStatSlim(filename, &fileStat)) return false;
+  if (!zip.loadFileStatSlim(filename, &fileStat, ownedVerifiedStream ? &entryCrc : nullptr)) return false;
 
   const long offset = zip.getDataOffset(fileStat);
   if (offset < 0) return false;
@@ -264,7 +264,7 @@ bool ZipFileStreamReader::begin(const std::string& zipPathIn, const char* filena
     inflateCtx.fileRemaining = compressedSize;
     inflateCtx.readBuf = readBuffer;
     inflateCtx.readBufSize = chunkSize;
-    if (!inflateCtx.reader.init(true)) {
+    if (!inflateCtx.reader.init(true, ownedVerifiedStream)) {
       LOG_ERR("ZIP", "Failed to init cooperative inflate reader (free=%u, maxAlloc=%u, chunk=%zu)", ESP.getFreeHeap(),
               ESP.getMaxAllocHeap(), chunkSize);
       abort();
@@ -412,6 +412,7 @@ void ZipFileStreamReader::abort() {
   dataOffset = 0;
   compressedSize = 0;
   uncompressedSize = 0;
+  entryCrc = 0;
   chunkSize = 0;
   totalProduced = 0;
   compressedConsumed = 0;
@@ -526,8 +527,8 @@ bool ZipFile::prepareDirectoryCache() {
   return true;
 }
 
-bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
-  if (!fileStatSlimCache.empty()) {
+bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat, uint32_t* crc) {
+  if (!crc && !fileStatSlimCache.empty()) {
     const auto it = fileStatSlimCache.find(filename);
     if (it != fileStatSlimCache.end()) {
       *fileStat = it->second;
@@ -549,6 +550,7 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
       if (wanted == std::string_view(reinterpret_cast<const char*>(entry + 46), nameLength)) {
         *fileStat = {directoryU16(entry + 10), directoryU32(entry + 20), directoryU32(entry + 24),
                      directoryU32(entry + 42)};
+        if (crc) *crc = directoryU32(entry + 16);
         return true;
       }
       offset += 46u + nameLength + directoryU16(entry + 30) + directoryU16(entry + 32);
@@ -588,6 +590,7 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
       fileStat->compressedSize = entry.compressedSize;
       fileStat->uncompressedSize = entry.uncompressedSize;
       fileStat->localHeaderOffset = entry.localHeaderOffset;
+      if (crc) *crc = entry.crc32;
       // Found it! Update cursor to next entry
       lastCentralDirPos = cursor.position();
       lastCentralDirPosValid = true;
@@ -681,9 +684,28 @@ bool ZipFile::loadZipDetails() {
   memcpy(&zipDetails.totalEntries, buffer + foundOffset + 10, sizeof(zipDetails.totalEntries));
   memcpy(&zipDetails.centralDirOffset, buffer + foundOffset + 16, sizeof(zipDetails.centralDirOffset));
   memcpy(&zipDetails.centralDirSize, buffer + foundOffset + 12, sizeof(zipDetails.centralDirSize));
+  zipDetails.eocdOffset = fileSize - scanRange + static_cast<size_t>(foundOffset);
   zipDetails.isSet = true;
 
   free(buffer);
+  return true;
+}
+
+bool ZipFile::directoryFingerprint(uint64_t& hash, bool (*cancel)(void*), void* context) {
+  const ScopedOpenClose zip{*this};
+  if (!zip || !loadZipDetails() || zipDetails.centralDirOffset > zipDetails.eocdOffset ||
+      zipDetails.centralDirSize == 0 ||
+      zipDetails.centralDirSize > zipDetails.eocdOffset - zipDetails.centralDirOffset ||
+      !file.seek(zipDetails.centralDirOffset))
+    return false;
+  uint8_t buffer[256];
+  hash = 14695981039346656037ULL;
+  for (size_t left = zipDetails.centralDirSize; left;) {
+    const size_t n = std::min(left, sizeof(buffer));
+    if ((cancel && cancel(context)) || file.read(buffer, n) != static_cast<int>(n)) return false;
+    for (size_t i = 0; i < n; ++i) hash = (hash ^ buffer[i]) * 1099511628211ULL;
+    left -= n;
+  }
   return true;
 }
 
@@ -702,6 +724,17 @@ bool ZipFile::close() {
   lastCentralDirPos = 0;
   lastCentralDirPosValid = false;
   return true;
+}
+
+bool ZipFile::findFirstOpenMember(const char* filename, FileStatSlim& member) {
+  if (!isOpen()) return false;
+  lastCentralDirPosValid = false;
+  return loadFileStatSlim(filename, &member);
+}
+
+bool ZipFile::readOpenMemberToStream(const char* filename, const FileStatSlim& member, Print& out,
+                                     const size_t chunkSize, const bool allowEarlyStop) {
+  return isOpen() && streamMember(filename, member, out, chunkSize, allowEarlyStop, micros());
 }
 
 bool ZipFile::getInflatedFileSize(const char* filename, size_t* size) {
@@ -760,7 +793,7 @@ int ZipFile::fillUncompressedSizes(const SizeTarget* targets, const size_t targe
 }
 
 int ZipFile::fillEntryIdentities(const EntryTarget* targets, const size_t targetCount, EntryIdentity* identities,
-                                 const size_t identityCount) {
+                                 const size_t identityCount, const size_t exactScanEntryLimit) {
   if (targets == nullptr || identities == nullptr || targetCount == 0) {
     return 0;
   }
@@ -769,6 +802,12 @@ int ZipFile::fillEntryIdentities(const EntryTarget* targets, const size_t target
   if (!zip) return -1;
 
   if (!loadZipDetails()) return -1;
+  const bool rejectAmbiguous = exactScanEntryLimit != 0;
+  if (rejectAmbiguous && (zipDetails.totalEntries > exactScanEntryLimit || zipDetails.centralDirSize > 64 * 1024 ||
+                          zipDetails.eocdOffset < zipDetails.centralDirOffset ||
+                          zipDetails.eocdOffset - zipDetails.centralDirOffset != zipDetails.centralDirSize)) {
+    return -1;
+  }
 
   int matched = 0;
   const auto expectedMatches = static_cast<int>(targetCount);
@@ -787,6 +826,7 @@ int ZipFile::fillEntryIdentities(const EntryTarget* targets, const size_t target
       return -1;
     }
     if (!entry.nameStored) continue;
+    if (rejectAmbiguous && memchr(itemName, '\0', entry.nameLen) != nullptr) return -1;
 
     EntryIdentity identity;
     identity.crc32 = entry.crc32;
@@ -802,6 +842,7 @@ int ZipFile::fillEntryIdentities(const EntryTarget* targets, const size_t target
     while (it != targetEnd && it->hash == hash && it->len == nameLen) {
       if (it->index < identityCount && it->path != nullptr && memcmp(it->path, itemName, nameLen) == 0 &&
           it->path[nameLen] == '\0') {
+        if (rejectAmbiguous && identities[it->index].found) return -1;
         identity.found = true;
         identities[it->index] = identity;
         ++matched;
@@ -809,11 +850,17 @@ int ZipFile::fillEntryIdentities(const EntryTarget* targets, const size_t target
       ++it;
     }
 
-    if (matched >= expectedMatches) {
+    if (!rejectAmbiguous && matched >= expectedMatches) {
       break;
     }
   }
 
+  // An understated EOCD entry count could hide a duplicate after the last
+  // claimed header. Fall back unless the count and byte length both agree.
+  if (rejectAmbiguous && (cursor.position() < zipDetails.centralDirOffset ||
+                          cursor.position() - zipDetails.centralDirOffset != zipDetails.centralDirSize)) {
+    return -1;
+  }
   return matched;
 }
 
@@ -962,7 +1009,11 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
 
   FileStatSlim fileStat = {};
   if (!loadFileStatSlim(filename, &fileStat)) return false;
+  return streamMember(filename, fileStat, out, chunkSize, allowEarlyStop, started);
+}
 
+bool ZipFile::streamMember(const char* filename, const FileStatSlim& fileStat, Print& out, const size_t chunkSize,
+                           const bool allowEarlyStop, const uint32_t started) {
   const long fileOffset = getDataOffset(fileStat);
   if (fileOffset < 0) return false;
 

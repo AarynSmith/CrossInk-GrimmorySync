@@ -13,6 +13,10 @@
 #include "blocks/ImageBlock.h"
 #include "blocks/TextBlock.h"
 
+namespace PageDeserializationBudget {
+class HeapBudget;
+}
+
 enum PageElementTag : uint8_t {
   TAG_PageLine = 1,
   TAG_PageImage = 2,  // New tag
@@ -52,18 +56,21 @@ class PageLine final : public PageElement {
 class PageImage final : public PageElement {
   std::unique_ptr<ImageBlock> imageBlock;
   bool inlineImage = false;
+  uint8_t linkId = 0;
 
  public:
-  PageImage(std::unique_ptr<ImageBlock> block, const int16_t xPos, const int16_t yPos, const bool inlineImage = false)
-      : PageElement(xPos, yPos), imageBlock(std::move(block)), inlineImage(inlineImage) {}
+  PageImage(std::unique_ptr<ImageBlock> block, const int16_t xPos, const int16_t yPos, const bool inlineImage = false,
+            const uint8_t linkId = 0)
+      : PageElement(xPos, yPos), imageBlock(std::move(block)), inlineImage(inlineImage), linkId(linkId) {}
   void render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true) override;
-  void render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack, bool imageGrayscale);
+  bool render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack, bool imageGrayscale);
   void renderPlaceholder(GfxRenderer& renderer, int xOffset, int yOffset, bool foregroundBlack) const;
   bool serialize(Print& file) override;
   PageElementTag getTag() const override { return TAG_PageImage; }
   static std::unique_ptr<PageImage> deserialize(FsFile& file);
   const ImageBlock& getImageBlock() const { return *imageBlock; }
   bool isInlineImage() const { return inlineImage; }
+  uint8_t getLinkId() const { return linkId; }
 };
 
 class PageHorizontalRule final : public PageElement {
@@ -97,6 +104,7 @@ class PageDropCap final : public PageElement {
   PageDropCap(uint8_t fontSize, uint16_t scale256, EpdFontFamily::Style style, const char* utf8, int16_t xPos,
               int16_t yPos, uint32_t fontFamily = 0);
   const char* getText() const { return text; }
+  uint8_t getFontSize() const { return fontSize; }
   void render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true) override;
   bool serialize(Print& file) override;
   PageElementTag getTag() const override { return TAG_PageDropCap; }
@@ -129,10 +137,13 @@ struct TableFragmentCell {
   static constexpr uint8_t MAX_SERIALIZED_LINES = 64;
   bool isHeader = false;
   uint8_t colSpan = 1;
+  // Fits the implicit alignment padding before the vector. Zero = legacy grid.
+  uint16_t rightEdge = 0;
   std::vector<std::shared_ptr<TextBlock>> lines;
 
   bool serialize(Print& file) const;
-  static bool deserialize(FsFile& file, TableFragmentCell& outCell);
+  static bool deserialize(FsFile& file, TableFragmentCell& outCell,
+                          PageDeserializationBudget::HeapBudget* heapBudget = nullptr);
 };
 
 struct TableFragmentRow {
@@ -142,7 +153,8 @@ struct TableFragmentRow {
   std::vector<TableFragmentCell> cells;
 
   bool serialize(Print& file) const;
-  static bool deserialize(FsFile& file, TableFragmentRow& outRow);
+  static bool deserialize(FsFile& file, TableFragmentRow& outRow,
+                          PageDeserializationBudget::HeapBudget* heapBudget = nullptr);
 };
 
 struct PageTextLine {
@@ -189,7 +201,8 @@ class PageTableFragment final : public PageElement {
   void render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true) override;
   bool serialize(Print& file) override;
   PageElementTag getTag() const override { return TAG_PageTableFragment; }
-  static std::unique_ptr<PageTableFragment> deserialize(FsFile& file);
+  static std::unique_ptr<PageTableFragment> deserialize(FsFile& file,
+                                                        PageDeserializationBudget::HeapBudget* heapBudget = nullptr);
   uint16_t getHeight() const;
 };
 
@@ -243,15 +256,18 @@ class Page {
 
   void render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true,
               bool imageGrayscale = true) const;
-  void renderText(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true) const;
-  void renderImages(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true,
+  // Optional cancellation is checked between elements; used only by idle font scans.
+  bool renderText(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true,
+                  bool (*shouldStop)(void*) = nullptr, void* context = nullptr) const;
+  bool renderImages(GfxRenderer& renderer, int fontId, int xOffset, int yOffset, bool foregroundBlack = true,
                     bool imageGrayscale = true) const;
   // When renderCachedImages is false, draw placeholders without checking or
   // reading image caches. This keeps transient queued pages free of image I/O.
-  void renderWithImagePlaceholders(GfxRenderer& renderer, int fontId, int xOffset, int yOffset,
-                                   bool foregroundBlack = true, bool renderCachedImages = true,
-                                   bool imageGrayscale = true) const;
+  void renderImagesWithPlaceholders(GfxRenderer& renderer, int fontId, int xOffset, int yOffset,
+                                    bool foregroundBlack = true, bool renderCachedImages = true,
+                                    bool imageGrayscale = true) const;
   bool forEachTextLine(PageTextLineVisitor visitor, void* context) const;
+  bool hasRecoverableUnshapedText(const GfxRenderer& renderer, int fontId) const;
   bool serialize(Print& file) const;
   static std::unique_ptr<Page> deserialize(FsFile& file);
 
@@ -272,12 +288,12 @@ class Page {
     });
   }
 
-  void prepareImageCaches() const;
+  void prepareImageCaches(bool grayscale) const;
 
-  bool hasImagesNeedingDecode() const {
-    return std::any_of(elements.begin(), elements.end(), [](const std::unique_ptr<PageElement>& element) {
+  bool hasImagesNeedingDecode(const bool grayscale) const {
+    return std::any_of(elements.begin(), elements.end(), [grayscale](const std::unique_ptr<PageElement>& element) {
       return element->getTag() == TAG_PageImage &&
-             static_cast<const PageImage&>(*element).getImageBlock().needsDecode();
+             static_cast<const PageImage&>(*element).getImageBlock().needsDecode(grayscale);
     });
   }
 

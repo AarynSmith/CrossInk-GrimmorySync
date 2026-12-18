@@ -20,6 +20,7 @@ struct BlockStyle {
   uint16_t fontScale = 256;
   uint8_t fontSize = 0;
   uint16_t lineHeight = 0;
+  int16_t ruledTextOffset = 0;
 
   CssTextAlign alignment = CssTextAlign::Justify;
   // Layout-only source alignment, kept separately from the reader prose override.
@@ -45,6 +46,9 @@ struct BlockStyle {
   // a full line-height gap when the <br> block stays empty (section-break use case).
   // NOT propagated through getCombinedBlockStyle so it can't leak into sibling blocks.
   bool fromBrElement = false;
+  // Layout-only marker for a figure, quotation, verse or deliberately aligned
+  // container; its descendant blocks should not adopt the prose preference.
+  bool keepPublisherAlignment = false;
 
   // Combined insets (margin + padding)
   [[nodiscard]] int16_t leftInset() const { return marginLeft + paddingLeft; }

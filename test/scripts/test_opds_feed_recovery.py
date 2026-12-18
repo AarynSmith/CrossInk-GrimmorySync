@@ -14,13 +14,16 @@ source = (root / "src/activities/browser/OpdsBookBrowserActivity.cpp").read_text
 
 def function(signature):
     start = source.index(signature)
-    return source[start:source.index("\n}", start) + 2]
+    return source[start:source.index("\n}", start) + 2].replace("psramHeapAvailable()", "mockPsramHeapAvailable()")
 
 
 prefix = r'''
 #include <OpdsParser.h>
 #include <OpdsFeedParser.h>
 #include <OpdsSearchTemplate.h>
+#include <OpenSearchDescParser.h>
+#include "network/HttpRedirectPolicy.h"
+#include <map>
 #include "util/UrlUtils.h"
 #include <vector>
 #include <Memory.h>
@@ -31,12 +34,15 @@ prefix = r'''
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #define LOG_DBG(...) ((void)0)
 #define LOG_ERR(...) ((void)0)
 struct RenderLock {};
+static bool hasPsram = false;
+bool mockPsramHeapAvailable() { return hasPsram; }
 struct I18n { static I18n& getInstance() { static I18n value; return value; } const char* getCode() const { return "en"; } };
 void replaceFolderEmoji(std::string&) {}
 constexpr const char *STR_MEMORY_ERROR = "memory", *STR_NO_SERVER_URL = "no server",
@@ -44,30 +50,41 @@ constexpr const char *STR_MEMORY_ERROR = "memory", *STR_NO_SERVER_URL = "no serv
   *STR_FEED_UNAUTHORIZED = "unauthorized", *STR_FEED_REDIRECTED = "redirected",
   *STR_FEED_SERVER_ERROR = "server error", *STR_FEED_UNREACHABLE = "unreachable",
   *STR_FETCH_FEED_FAILED = "fetch", *STR_PREV_PAGE = "previous", *STR_NEXT_PAGE = "next",
-  *STR_NO_ENTRIES = "empty";
+  *STR_NO_ENTRIES = "empty", *STR_LIBRARY_SEARCH_FAILED = "search unavailable";
 const char* tr(const char* text) { return text; }
 struct HttpDownloader {
   enum DownloadError { OK, HTTP_ERROR, UNAUTHORIZED, FILE_ERROR };
   enum class Transport { WOLFSSL };
-  struct DownloadOptions { Transport transport; std::string_view authorizationOrigin; };
+  struct Session { void reset() {} };
+  struct DownloadOptions { Transport transport; std::string_view authorizationOrigin; Session* session = nullptr;
+    std::string* finalUrl = nullptr; size_t maxBytes = 0; bool reserveFullRecord = false; };
+  static inline std::map<std::string, std::pair<std::string,std::string>> documents;
+  static inline std::vector<std::string> urls;
   static inline std::string response, requestedUrl;
   static inline DownloadError outcome = OK;
   static inline int status = 200;
   static inline bool withheld = false;
   static inline size_t delivered = 0;
+  static inline std::function<void(bool)> beforeReading;
+  static inline std::string expectedAuthorizationOrigin = "http://opds.example/recent";
   static DownloadError streamUrl(const std::string& url, const std::function<bool(const uint8_t*, size_t)>& cb,
                                 std::nullptr_t, const std::string&, const std::string&, DownloadOptions options,
                                 HttpRequestDiagnostics* diagnostics = nullptr) {
     requestedUrl = url;
-    assert(options.authorizationOrigin == "http://opds.example/recent");
+    urls.push_back(url);
+    const auto it = documents.find(url);
+    const auto& payload = it == documents.end() ? response : it->second.first;
+    if (options.finalUrl) *options.finalUrl = it == documents.end() ? url : it->second.second;
+    assert(options.authorizationOrigin == expectedAuthorizationOrigin);
+    if (beforeReading) beforeReading(options.reserveFullRecord);
     HttpRequestDiagnostics local;
     if (!diagnostics) diagnostics = &local;
-    *diagnostics = {status, true, withheld, false};
+    *diagnostics = {}; diagnostics->status = status; diagnostics->attempted = true; diagnostics->authorizationWithheld = withheld;
     delivered = 0;
-    for (size_t offset = 0; offset < response.size(); offset += 37) {
-      const size_t n = std::min(size_t{37}, response.size() - offset);
+    for (size_t offset = 0; offset < payload.size(); offset += 37) {
+      const size_t n = std::min(size_t{37}, payload.size() - offset);
       delivered += n;
-      if (!cb(reinterpret_cast<const uint8_t*>(response.data() + offset), n)) {
+      if (!cb(reinterpret_cast<const uint8_t*>(payload.data() + offset), n)) {
         diagnostics->callbackRejected = true;
         return FILE_ERROR;
       }
@@ -75,7 +92,15 @@ struct HttpDownloader {
     return outcome;
   }
 };
+struct CatalogDouble {
+  auto get(const std::string& url, const std::function<bool(const uint8_t*, size_t)>& body,
+           const std::string& user, const std::string& password, HttpDownloader::DownloadOptions options,
+           HttpRequestDiagnostics* diagnostics = nullptr) {
+    return HttpDownloader::streamUrl(url, body, nullptr, user, password, options, diagnostics);
+  }
+};
 struct OpdsBookBrowserActivity {
+  CatalogDouble catalogClient;
   enum class BrowserState { ERROR, BROWSING };
   static constexpr size_t OPDS_BROWSER_ENTRY_CAPACITY = MAX_OPDS_FEED_ENTRIES + 2;
   std::unique_ptr<OpdsEntry[]> entries;
@@ -83,9 +108,11 @@ struct OpdsBookBrowserActivity {
   bool uiReady = true, hasPrevPageRow = false, hasNextPageRow = false;
   int selectorIndex = 0, topIndex = 0;
   BrowserState state = BrowserState::ERROR;
-  std::string errorMessage, searchTemplate, currentPath;
+  std::string errorMessage, searchTemplate, searchDescriptionUrl, searchBaseUrl, currentPath;
   std::vector<std::string> navigationHistory;
-  void showLoadingBeforeFetch() {}
+  void showLoadingBeforeFetch() { clearEntries(); }
+  bool hasSearch() const { return !searchTemplate.empty() || !searchDescriptionUrl.empty(); }
+  bool ensureSearchTemplate();
   void performSearch(const std::string&);
   struct { std::string url = "http://opds.example/recent", username, password; } server;
   struct Input {
@@ -105,7 +132,7 @@ main = r'''
 void assertEmpty(const OpdsBookBrowserActivity& browser) {
   assert(browser.entryCount == 0);
   assert(!browser.uiReady && !browser.hasNextPageRow && !browser.hasPrevPageRow);
-  for (size_t i = 0; i < browser.OPDS_BROWSER_ENTRY_CAPACITY; ++i) {
+  for (size_t i = 0; browser.entries && i < browser.OPDS_BROWSER_ENTRY_CAPACITY; ++i) {
     const auto& entry = browser.entries[i];
     assert(entry.title.empty() && entry.author.empty() && entry.href.empty() && entry.id.empty());
     assert(entry.description[0] == '\0');
@@ -214,19 +241,103 @@ int main() {
   HttpDownloader::outcome = HttpDownloader::OK;
   HttpDownloader::status = 200;
   HttpDownloader::response = R"({"navigation":[{"title":"Result","href":"result"}]})";
+  browser.searchBaseUrl.clear();
   browser.currentPath = "/catalog/fiction/index.json?page=1";
   browser.searchTemplate = "search{?query,title,author}";
   browser.performSearch("a & café");
   assert(HttpDownloader::requestedUrl == "http://opds.example/catalog/fiction/search?query=a%20%26%20caf%C3%A9");
   assert(browser.navigationHistory.back() == "/catalog/fiction/index.json?page=1");
+  browser.searchBaseUrl.clear();
   browser.currentPath = "/catalog/fiction/index.json?page=1";
   browser.searchTemplate = "{?query}";
   browser.performSearch("book");
   assert(HttpDownloader::requestedUrl == "http://opds.example/catalog/fiction/index.json?query=book");
+  browser.searchBaseUrl.clear();
   browser.searchTemplate = "../search?q={searchTerms}&page={startPage?}";
   browser.performSearch("new book");
   assert(HttpDownloader::requestedUrl == "http://opds.example/catalog/search?q=new%20book&page=");
-  std::puts("OPDS Atom/JSON cleanup, retry, pagination, parser OOM, publication fetch and HTTP errors passed");
+  HttpDownloader::response = "<feed>" + book + "<link rel='search' type='application/opensearchdescription+xml' href='../search/description.xml'/></feed>";
+  HttpDownloader::documents["http://opds.example/search/description.xml"] = {
+    "<OpenSearchDescription><Url type='application/atom+xml' template='results?q={searchTerms}'/></OpenSearchDescription>",
+    "http://opds.example/redirected/description.xml"};
+  const auto callsBeforeLinkedFeed = HttpDownloader::urls.size();
+  browser.fetchFeed("http://opds.example/catalog/index.xml");
+  assert(browser.entryCount == 1 && browser.state == OpdsBookBrowserActivity::BrowserState::BROWSING);
+  assert(HttpDownloader::urls.size() == callsBeforeLinkedFeed + 1);
+  assert(browser.hasSearch() && browser.searchTemplate.empty());
+  assert(browser.searchDescriptionUrl == "http://opds.example/search/description.xml");
+  assert(browser.searchBaseUrl == "http://opds.example/catalog/index.xml");
+  browser.performSearch("");
+  assert(HttpDownloader::urls.size() == callsBeforeLinkedFeed + 1 && browser.entryCount == 1);
+  HttpDownloader::response = "<feed>" + book + "</feed>";
+  browser.performSearch("a & café");
+  assert(HttpDownloader::requestedUrl == "http://opds.example/redirected/results?q=a%20%26%20caf%C3%A9");
+  assert(HttpDownloader::urls.size() == callsBeforeLinkedFeed + 3);
+  assert(HttpDownloader::urls[callsBeforeLinkedFeed + 1] == "http://opds.example/search/description.xml");
+  HttpDownloader::response = "<feed>" + book + "<link rel='search' type='application/opensearchdescription+xml' href='../search/description.xml'/></feed>";
+  HttpDownloader::documents["http://opds.example/search/description.xml"].first = "<invalid>";
+  browser.fetchFeed("http://opds.example/catalog/index.xml");
+  assert(browser.entryCount == 1 && browser.hasSearch() && browser.searchTemplate.empty());
+  const auto previousHistory = browser.navigationHistory;
+  const auto previousPath = browser.currentPath;
+  const auto beforeBadSearch = HttpDownloader::urls.size();
+  browser.performSearch("bad");
+  assert(HttpDownloader::urls.size() == beforeBadSearch + 1 && browser.errorMessage == STR_LIBRARY_SEARCH_FAILED);
+  assert(browser.navigationHistory == previousHistory && browser.currentPath == previousPath);
+  HttpDownloader::documents.clear();
+  const auto callsBefore = HttpDownloader::urls.size();
+  HttpDownloader::response = "<feed>" + book + "<link rel='search' type='application/opensearchdescription+xml' href='http://opds.example/insecure'/></feed>";
+  browser.fetchFeed("https://opds.example/catalog/index.xml");
+  assert(HttpDownloader::urls.size() == callsBefore + 1 && !browser.hasSearch());
+  HttpDownloader::response = "<feed>" + book + "<link rel='search' type='application/opensearchdescription+xml' href='/search'/></feed>";
+  HttpDownloader::documents["https://opds.example/search"] = {
+    "<OpenSearchDescription><Url type='application/atom+xml' template='http://opds.example/s?q={searchTerms}'/></OpenSearchDescription>",
+    "https://opds.example/search"};
+  browser.fetchFeed("https://opds.example/catalog/index.xml");
+  assert(browser.hasSearch());
+  const auto beforeDowngrade = HttpDownloader::urls.size();
+  HttpDownloader::beforeReading = [&](bool reserved) {
+    assert(!reserved && !browser.entries && !browser.uiReady);
+  };
+  browser.performSearch("not over HTTP");
+  assert(HttpDownloader::urls.size() == beforeDowngrade + 1 && browser.errorMessage == STR_LIBRARY_SEARCH_FAILED);
+  HttpDownloader::beforeReading = nullptr;
+  HttpDownloader::documents.clear();
+  browser.server.url = "https://opds.example/recent";
+  HttpDownloader::expectedAuthorizationOrigin = browser.server.url;
+  HttpDownloader::beforeReading = [&](bool reserved) {
+    assert(reserved && !browser.entries && !browser.uiReady);
+  };
+  HttpDownloader::response = "<feed>" + book;
+  HttpDownloader::outcome = HttpDownloader::HTTP_ERROR;
+  browser.fetchFeed("");
+  assert(browser.errorMessage == STR_FETCH_FEED_FAILED);
+  assertEmpty(browser);
+
+  HttpDownloader::response.clear();
+  HttpDownloader::status = 401;
+  HttpDownloader::outcome = HttpDownloader::UNAUTHORIZED;
+  browser.fetchFeed("");
+  assert(browser.errorMessage == STR_FEED_UNAUTHORIZED && !browser.entries);
+  assertEmpty(browser);
+
+  HttpDownloader::status = 200;
+  HttpDownloader::outcome = HttpDownloader::OK;
+  browser.fetchFeed("");
+  assert(browser.errorMessage == STR_PARSE_FEED_FAILED && !browser.entries);
+
+  HttpDownloader::response = full;
+  browser.fetchFeed("");
+  assert(browser.entryCount == browser.OPDS_BROWSER_ENTRY_CAPACITY);
+  assert(browser.entries[1].description[0] == 'd');
+  assert(browser.hasNextPageRow && browser.hasPrevPageRow);
+  assert(XmlTestHeap::live == 0);
+  hasPsram = true;
+  HttpDownloader::beforeReading = [&](bool reserved) { assert(!reserved && browser.entries); };
+  browser.fetchFeed("");
+  assert(browser.entryCount == browser.OPDS_BROWSER_ENTRY_CAPACITY);
+  HttpDownloader::beforeReading = {};
+  std::puts("OPDS linked OpenSearch, Atom/JSON cleanup, retry, pagination, parser OOM, publication fetch and HTTP errors passed");
 }
 '''
 
@@ -235,6 +346,7 @@ with tempfile.TemporaryDirectory(prefix="crossink-opds-recovery-") as temp:
     harness = temp / "recovery.cpp"
     harness.write_text(prefix + "\n".join(function(signature) for signature in (
         "void OpdsBookBrowserActivity::fetchFeed(",
+        "bool OpdsBookBrowserActivity::ensureSearchTemplate(",
         "void OpdsBookBrowserActivity::performSearch(",
         "bool OpdsBookBrowserActivity::loadPublication(",
         "bool OpdsBookBrowserActivity::ensureEntryBuffer(",
@@ -255,6 +367,7 @@ with tempfile.TemporaryDirectory(prefix="crossink-opds-recovery-") as temp:
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", *flags, *includes,
                     str(harness), str(root / "lib/OpdsParser/OpdsParser.cpp"),
                     str(root / "lib/OpdsParser/OpdsFeedParser.cpp"),
+                    str(root / "lib/OpdsParser/OpenSearchDescParser.cpp"),
                     str(root / "lib/OpdsParser/OpdsJsonParser.cpp"),
                     str(root / "lib/OpdsParser/OpdsSearchTemplate.cpp"), str(root / "src/util/UrlUtils.cpp"),
                     str(root / "freeink-sdk/libs/network/JsonSax/src/StreamingJsonParser.cpp"), *objects, "-o", str(binary)], check=True)

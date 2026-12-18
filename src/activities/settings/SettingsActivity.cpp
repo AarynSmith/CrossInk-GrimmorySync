@@ -28,6 +28,7 @@
 #include "FilenameFontSystem.h"
 #include "FontSelectionActivity.h"
 #include "HyphenationManagerActivity.h"
+#include "activities/home/FileBrowserActivity.h"
 #include "util/PluginEvents.h"
 #if CROSSINK_SCALABLE_FONTS
 #include "TtfRenderOptionsActivity.h"
@@ -110,7 +111,26 @@ void formatFrontlightScheduleTime(const uint16_t timeOfDay, char* const buf, con
            I18N.get(time.isPm ? StrId::STR_PM : StrId::STR_AM));
 }
 
-Rect settingsHeaderRect(const GfxRenderer& renderer) { return TouchHeaderBackButton::compactHeaderRect(renderer); }
+bool isDarkModeScheduleTime(const SettingInfo& setting) {
+  return setting.valuePtr == &CrossPointSettings::darkModeOnSlot ||
+         setting.valuePtr == &CrossPointSettings::darkModeOffSlot;
+}
+
+// A touch drag can stop between steps. Show and store the same nearest slot.
+uint8_t darkModeSlotForMinutes(const int minutes) { return static_cast<uint8_t>((minutes + 15) / 30); }
+
+void formatDarkModeScheduleTime(const int rawMinutes, char* const buf, const size_t len) {
+  const uint16_t minutes = darkModeSlotForMinutes(rawMinutes) * 30;
+  if (SETTINGS.clockFormat == 1) {
+    formatFrontlightScheduleTime(minutes, buf, len);
+  } else {
+    snprintf(buf, len, "%02u:%02u", static_cast<unsigned>(minutes / 60), static_cast<unsigned>(minutes % 60));
+  }
+}
+
+const char* settingsHeaderTitle(const bool fileBrowser) {
+  return fileBrowser ? tr(STR_FILE_BROWSER_SETTINGS) : tr(STR_SETTINGS_TITLE);
+}
 
 bool useLandscapeTouchLayout(const GfxRenderer& renderer) {
   // Layout is an app capability decision, not a live GT911 probe or SDK board
@@ -176,7 +196,8 @@ std::string formatCompactDuration(const uint32_t seconds) {
   return buf;
 }
 
-void drawSystemVersionFooter(const GfxRenderer& renderer, const ThemeMetrics& metrics) {
+// Return the top of the footer so the list can reserve exactly the space drawn.
+int drawSystemVersionFooter(const GfxRenderer& renderer, const ThemeMetrics& metrics) {
   const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   const std::string label = std::string("CrossInk+GrimmorySync ") + AppVersion::version();
   const int maxWidth = safe.width - systemVersionFooterSideMargin * 2;
@@ -184,7 +205,7 @@ void drawSystemVersionFooter(const GfxRenderer& renderer, const ThemeMetrics& me
 
   if (renderer.getTextWidth(SMALL_FONT_ID, label.c_str()) <= maxWidth) {
     drawCenteredTextLine(renderer, safe, bottomLineY, label);
-    return;
+    return bottomLineY;
   }
 
   size_t fallbackBreak = std::string::npos;
@@ -212,9 +233,15 @@ void drawSystemVersionFooter(const GfxRenderer& renderer, const ThemeMetrics& me
   const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID);
   drawCenteredTextLine(renderer, safe, bottomLineY - lineHeight, firstLine);
   drawCenteredTextLine(renderer, safe, bottomLineY, secondLine);
+  return bottomLineY - lineHeight;
 }
 
 std::string formatSettingValue(const SettingInfo& setting) {
+  if (isDarkModeScheduleTime(setting)) {
+    char valueBuffer[20];
+    formatDarkModeScheduleTime((SETTINGS.*setting.valuePtr) * 30, valueBuffer, sizeof(valueBuffer));
+    return valueBuffer;
+  }
   if (setting.value16Ptr == &CrossPointSettings::frontlightScheduleStart ||
       setting.value16Ptr == &CrossPointSettings::frontlightScheduleEnd) {
     const uint16_t timeOfDay = SETTINGS.*(setting.value16Ptr);
@@ -355,7 +382,7 @@ void SettingsActivity::rebuildSettingsLists() {
   const auto allSettings = getSettingsList(needsFonts ? &sdFontSystem.registry() : nullptr, &dictionaryRegistry);
   displaySettings = buildGroupedDisplaySettingsList(allSettings);
 #ifndef SIMULATOR
-  if (BoardConfig::isX4Pro() || CROSSINK_APP_DEVICE_X4CLASSIC) {
+  if (!CrossPointSettings::fadingFixSupported()) {
     displaySettings.erase(
         std::remove_if(displaySettings.begin(), displaySettings.end(),
                        [](const SettingInfo& setting) { return setting.valuePtr == &CrossPointSettings::fadingFix; }),
@@ -406,6 +433,7 @@ void SettingsActivity::rebuildSettingsLists() {
                                        (hasSettingByName(allSettings, StrId::STR_TILT_PAGE_TURN) ? 1u : 0u) +
                                        (hasSettingByName(allSettings, StrId::STR_TILT_PAGE_TURN_DIRECTION) ? 1u : 0u) +
                                        (hasSettingByName(allSettings, StrId::STR_TILT_NEXT_PAGE_ONLY) ? 1u : 0u) +
+                                       (hasSettingByName(allSettings, StrId::STR_TILT_SENSITIVITY) ? 1u : 0u) +
                                        (hasSettingByName(allSettings, StrId::STR_NEXT_PAGE) ? 1u : 0u);
   // cppcheck-suppress knownConditionTrueFalse
   const size_t expectedFrontButtonCount = hasFrontButtons ? controlsFrontButtonCount : 0u;
@@ -758,10 +786,11 @@ void SettingsActivity::openFilenameFontPicker() {
   // and owned/reused by the popup; too large for the render-task stack.
   std::vector<OptionPopup::Note> notes;
   notes.reserve(filenameFontNames.size());
-  for (const auto& family : filenameFontNames) {
-    notes.emplace_back(family.error == FontLoadError::None ? "" : I18N.get(uiFontErrorString(family.error)),
-                       family.error == FontLoadError::None ? tr(STR_FILENAME_FONT_HINT) : "");
-  }
+  std::transform(filenameFontNames.begin(), filenameFontNames.end(), std::back_inserter(notes), [](const auto& family) {
+    const bool valid = family.error == FontLoadError::None;
+    return OptionPopup::Note(valid ? "" : I18N.get(uiFontErrorString(family.error)),
+                             valid ? tr(STR_FILENAME_FONT_HINT) : "");
+  });
   optionPopup.setOptionNotes(std::move(notes));
   requestUpdate();
 #endif
@@ -1154,6 +1183,32 @@ void SettingsActivity::applyUiSettingChange(uint8_t CrossPointSettings::* valueP
 }
 
 void SettingsActivity::loop() {
+#if FREEINK_DEVICE_EEGO_A4
+  // Run on the activity loop after the confirmation callback has returned.
+  if (eegoDisplayCalibrationPending) {
+    eegoDisplayCalibrationPending = false;
+    RenderLock lock(*this);
+    optionPopup.clear();
+    renderer.clearScreen();
+    GUI.drawPopup(renderer, tr(STR_EEGO_DISPLAY_CALIBRATING));
+#ifndef SIMULATOR
+    const auto vcom = display.calibrateVcom();
+#else
+    const uint8_t vcom = 0;  // A simulator cannot measure panel voltage.
+#endif
+    if (vcom) {
+      LOG_INF("SET", "EEGO display calibration saved: VCOM 0x%02X", static_cast<unsigned>(vcom));
+    } else {
+      LOG_ERR("SET", "EEGO display calibration failed; previous value kept");
+    }
+    static constexpr StrId options[] = {StrId::STR_OK};
+    optionPopup.show(vcom ? StrId::STR_EEGO_DISPLAY_CALIBRATION_SAVED : StrId::STR_EEGO_DISPLAY_CALIBRATION_FAILED,
+                     options, 1, 0, [this](int) { requestUpdate(); });
+    renderer.clearScreen();
+    requestUpdate();
+    return;
+  }
+#endif
 #if CROSSINK_SCALABLE_FONTS
   if (filenameFontSelectionPending) {
     filenameFontSelectionPending = false;
@@ -1230,7 +1285,7 @@ void SettingsActivity::loop() {
   if (optionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
 
   const auto& metrics = UITheme::getInstance().getMetrics();
-  if (TouchHeaderBackButton::wasTapped(mappedInput, settingsHeaderRect(renderer))) {
+  if (TouchHeaderBackButton::wasTapped(mappedInput, renderer, settingsHeaderTitle(isFileBrowserView()))) {
     if (!isFileBrowserView() && activeSubmenu != SettingAction::None) {
       closeSubmenu();
       requestUpdate();
@@ -1422,6 +1477,26 @@ void SettingsActivity::toggleCurrentSetting() {
   const bool sleepScreenChanged = setting.valuePtr == &CrossPointSettings::sleepScreen;
   const bool quickResumeTimeoutChanged = setting.valuePtr == &CrossPointSettings::quickResumeSleepScreen;
 
+  if (isDarkModeScheduleTime(setting)) {
+    auto picker = makeUniqueNoThrow<IntervalSelectionActivity>(
+        renderer, mappedInput, "DarkModeScheduleTime", setting.nameId, (SETTINGS.*setting.valuePtr) * 30, 0,
+        (DarkModeSchedule::kSlotCount - 1) * 30, 30, 60, StrId::STR_NONE_OPT, /*readerActivity=*/false,
+        /*allowPowerAsConfirm=*/false, /*ignoreInitialConfirmRelease=*/false, /*showPercentValue=*/false,
+        StrId::STR_NONE_OPT, /*overrideDisabledReaderTouchscreen=*/false, /*showTouchHeaderBackButton=*/true,
+        formatDarkModeScheduleTime, /*tapStep=*/30);
+    if (!picker) {
+      LOG_ERR("SET", "Could not allocate Dark Mode schedule picker");
+      return;
+    }
+    startActivityForResult(std::move(picker), [this, field = setting.valuePtr](const ActivityResult& result) {
+      if (!result.isCancelled) {
+        SETTINGS.*field = darkModeSlotForMinutes(static_cast<int>(std::get<IntervalResult>(result.data).value));
+        SETTINGS.saveToFile();
+      }
+      requestUpdate();
+    });
+    return;
+  }
   if (setting.nameId == StrId::STR_TIME_TO_SLEEP) {
     openSleepTimeoutPicker();
     return;
@@ -1515,6 +1590,18 @@ void SettingsActivity::toggleCurrentSetting() {
     auto resultHandler = [this](const ActivityResult&) { SETTINGS.saveToFile(); };
 
     switch (setting.action) {
+#if FREEINK_DEVICE_EEGO_A4
+      case SettingAction::EegoDisplayCalibration: {
+        static constexpr StrId options[] = {StrId::STR_CANCEL, StrId::STR_CONFIRM};
+        RenderLock lock(*this);
+        optionPopup.show(
+            StrId::STR_EEGO_DISPLAY_CALIBRATION, options, 2, 0,
+            [this](int choice) { eegoDisplayCalibrationPending = choice == 1; },
+            OptionPopup::Note("", tr(STR_EEGO_DISPLAY_CALIBRATION_HINT)));
+        requestUpdate();
+        return;
+      }
+#endif
       case SettingAction::ScreenCalibration: {
         auto activity = makeUniqueNoThrow<ScreenCalibrationActivity>(renderer, mappedInput);
         if (!activity) {
@@ -1579,6 +1666,42 @@ void SettingsActivity::toggleCurrentSetting() {
       case SettingAction::GrimmorySync:
         startActivityForResult(std::make_unique<GrimmorySettingsActivity>(renderer, mappedInput), resultHandler);
         break;
+      case SettingAction::PrepareBooksCharging: {
+        static constexpr StrId choices[] = {StrId::STR_SELECT_FOLDER, StrId::STR_OFF};
+        auto saveFolder = [this](const std::string& folder) {
+          std::optional<RenderLock> lock;
+          if (!RenderLock::heldByCurrentTask()) lock.emplace();
+          const auto previous = APP_STATE.chargePreparationFolder;
+          APP_STATE.chargePreparationFolder = folder;
+          if (!APP_STATE.saveToFile()) {
+            APP_STATE.chargePreparationFolder = previous;
+            LOG_ERR("SET", "Could not save charging folder");
+            GUI.drawPopup(renderer, tr(STR_LANGUAGE_IO_ERROR));
+          }
+          requestUpdate();
+        };
+        optionPopup.show(StrId::STR_PREPARE_BOOKS_EXPLANATION, choices,
+                         APP_STATE.chargePreparationFolder.empty() ? 1 : 2, 0, [this, saveFolder](int index) {
+                           if (index == 1) {
+                             saveFolder("");
+                             return;
+                           }
+                           auto picker = makeUniqueNoThrow<FileBrowserActivity>(
+                               renderer, mappedInput,
+                               APP_STATE.chargePreparationFolder.empty() ? "/" : APP_STATE.chargePreparationFolder,
+                               FileBrowserActivity::Mode::PickDirectory, StrId::STR_SELECT_FOLDER);
+                           if (!picker) {
+                             LOG_ERR("SET", "Could not allocate folder picker");
+                             return;
+                           }
+                           startActivityForResult(std::move(picker), [saveFolder](const ActivityResult& result) {
+                             const auto* path = std::get_if<FilePathResult>(&result.data);
+                             if (!result.isCancelled && path) saveFolder(path->path.empty() ? "/" : path->path);
+                           });
+                         });
+        requestUpdate();
+        return;
+      }
       case SettingAction::Plugins: {
         static constexpr StrId OPTIONS[] = {StrId::STR_ENABLED, StrId::STR_DISABLED, StrId::STR_CANCEL};
         optionPopup.show(StrId::STR_PLUGINS, OPTIONS, 3, SETTINGS.pluginsEnabled ? 0 : 1, [this](const int idx) {
@@ -1711,6 +1834,9 @@ void SettingsActivity::toggleCurrentSetting() {
     CrossPointSettings::normalizeTwoFingerSwipeActions(SETTINGS, setting.valuePtr);
   }
   QuickActions::settingChanged(SETTINGS, setting.valuePtr);
+  if (setting.valuePtr == &CrossPointSettings::darkModeScheduleEnabled) {
+    SETTINGS.darkModeAppliedBoundary = 0;
+  }
   SETTINGS.saveToFile();
   // Apply this while `setting` still refers to the current list; rebuilding
   // below clears its backing vector and invalidates the reference.
@@ -1816,6 +1942,12 @@ void SettingsActivity::openIdleTimeThresholdPicker() {
 
 std::string SettingsActivity::settingValueText(const SettingInfo& setting) {
   if (isPageGestureSettingDisabled(setting)) return tr(STR_DISABLED);
+  if (setting.action == SettingAction::PrepareBooksCharging) {
+    const auto& folder = APP_STATE.chargePreparationFolder;
+    if (folder.empty()) return tr(STR_OFF);
+    const auto slash = folder.rfind('/');
+    return folder == "/" || slash == std::string::npos ? folder : folder.substr(slash + 1);
+  }
   if (setting.action == SettingAction::Plugins) return SETTINGS.pluginsEnabled ? tr(STR_ENABLED) : tr(STR_DISABLED);
   if (settingShowsNavigationCaret(setting)) return ">";
   if (setting.type == SettingType::TOGGLE && setting.valuePtr != nullptr) {
@@ -1855,10 +1987,10 @@ void SettingsActivity::buildSettingsScreen(UiApp::ScreenType& screen) {
   const bool landscapeTouch = useLandscapeTouchLayout(renderer);
 #endif
   const fui::Rect safe = screen.frame().safeRect();
-  // setContentMargin() is relative to the bezel-safe rectangle, while the
-  // compact header geometry is in absolute screen coordinates. Overlap the
-  // tab's top rule with the header's final underline pixel.
-  const int tabTop = std::max<int>(safe.y, CompactHeader::headerBottomY(renderer) - 1);
+  // Draw and lay out against the same header. The tab's top rule shares the
+  // header's final underline pixel rather than leaving a second divider above it.
+  const Rect header = TouchHeaderBackButton::compactHeaderRect(renderer);
+  const int tabTop = std::max<int>(safe.y, header.y + header.height - 1);
   setUiContentMargin(
       screen, renderer,
       fui::Insets{static_cast<int16_t>(tabTop), 0, static_cast<int16_t>(UITheme::getButtonHintsReserve(renderer)), 0});
@@ -1893,6 +2025,12 @@ void SettingsActivity::buildSettingsScreen(UiApp::ScreenType& screen) {
       }
     }
     return;
+  }
+
+  if (selectedCategoryIndex == 3) {
+    const int footerTop = drawSystemVersionFooter(renderer, metrics);
+    const int footerReserve = std::max(0, screen.body().bottom() - footerTop + metrics.verticalSpacing);
+    screen.insetContent(fui::Insets{0, 0, static_cast<int16_t>(footerReserve), 0});
   }
 
   // Category tabs. The selected pill dims to a dither when the selection is
@@ -2018,6 +2156,15 @@ void SettingsActivity::buildSettingsScreen(UiApp::ScreenType& screen) {
   items.reserve(settings.size());
   for (size_t i = 0; i < settings.size(); i++) {
     values[i] = settingValueText(settings[i]);
+    if (settings[i].action == SettingAction::PrepareBooksCharging) {
+      auto style = screen.theme().bodyText;
+      style.maxLines = 1;
+      const auto width = static_cast<int16_t>(screen.body().width / 3);
+      std::string shortened;
+      fui::layoutText(screen.target(), {0, 0, width, screen.target().lineHeight(style.font)}, values[i].c_str(), style,
+                      [&](const char* line, fui::Rect) { shortened = line; });
+      values[i] = std::move(shortened);
+    }
     const bool isSectionHeader = settings[i].type == SettingType::SECTION_HEADER;
     fui::ListItem item;
     item.enabled = !isPageGestureSettingDisabled(settings[i]);
@@ -2071,11 +2218,10 @@ void SettingsActivity::render(RenderLock&&) {
   renderer.clearScreen();
 
   const auto pageWidth = renderer.getScreenWidth();
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  const char* title = isFileBrowserView() ? tr(STR_FILE_BROWSER_SETTINGS) : tr(STR_SETTINGS_TITLE);
+  const char* title = settingsHeaderTitle(isFileBrowserView());
 
   if (mappedInput.hasTouchHardware()) {
-    TouchHeaderBackButton::drawCompact(renderer, title, false, false);
+    TouchHeaderBackButton::drawCompact(renderer, title);
   } else {
     CompactHeader::drawTitle(renderer, title);
   }
@@ -2083,11 +2229,6 @@ void SettingsActivity::render(RenderLock&&) {
   uiReady = false;
   renderUiApp(app, uiTarget);
   uiReady = true;
-
-  // Keep build information discoverable without crowding the common header.
-  if (!isFileBrowserView() && selectedCategoryIndex == 3) {
-    drawSystemVersionFooter(renderer, metrics);
-  }
 
   const auto confirmLabel =
       (!isFileBrowserView() && selectedSettingIndex == 0)
@@ -2098,6 +2239,7 @@ void SettingsActivity::render(RenderLock&&) {
                       (*currentSettings)[selectedSettingIndex - 1].type == SettingType::ACTION ||
                       (*currentSettings)[selectedSettingIndex - 1].nameId == StrId::STR_FONT_FAMILY ||
                       (*currentSettings)[selectedSettingIndex - 1].nameId == StrId::STR_TIME_TO_SLEEP ||
+                      isDarkModeScheduleTime((*currentSettings)[selectedSettingIndex - 1]) ||
                       (*currentSettings)[selectedSettingIndex - 1].type == SettingType::STRING ||
                       (*currentSettings)[selectedSettingIndex - 1].valuePtr == &CrossPointSettings::lineHeightPercent ||
                       (*currentSettings)[selectedSettingIndex - 1].valuePtr ==

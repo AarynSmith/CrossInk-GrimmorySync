@@ -15,11 +15,10 @@
 #include <BatteryEstimate.h>
 #endif
 
-// Opt-in battery telemetry for diagnosing a miscalibrated fuel gauge. Off in
-// every shipping environment; the `debug` PlatformIO env sets it to 1. Defined
-// here because this is the lowest layer that consumes it.
+// The firmware exposes opt-in battery telemetry. A constrained custom build
+// can omit it; the simulator's stand-in HAL does not define it.
 #ifndef CROSSINK_BATTERY_DIAG_LOG
-#define CROSSINK_BATTERY_DIAG_LOG 0
+#define CROSSINK_BATTERY_DIAG_LOG 1
 #endif
 
 class HalPowerManager;
@@ -42,6 +41,8 @@ class HalPowerManager {
   uint16_t getPiccoBatteryPercentage() const;
 #endif
 
+  uint32_t graceStartedMs = 0;
+  uint32_t graceDurationMs = 0;
   uint32_t lockCount = 0;                 // Overlapping jobs keep full speed until the last lock ends.
   SemaphoreHandle_t modeMutex = nullptr;  // Protect access to lockCount and CPU mode
 
@@ -62,23 +63,28 @@ class HalPowerManager {
 
   // Control CPU frequency for power saving
   void setPowerSaving(bool enabled);
+  void deferPowerSaving(uint32_t durationMs);
 
   // Setup wake up GPIO and enter deep sleep
   // Should be called inside main loop() to handle the lockCount
   void startDeepSleep(HalGPIO& gpio) const;
+  using ChargerStatus = BatteryMonitor::Status;
 #if FREEINK_DEVICE_PICCO
   // Called once at startup. USB light-sleep wakes use an intentional restart.
   void restoreBatteryAfterSleep(bool usbSleepWake);
   // Remain in light sleep on USB power; true means Power requested wake.
-  bool holdWhileUsbPowered(HalGPIO& gpio) const;
+  // afterPoll observes the same charger read after any overlay repaint.
+  bool holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(void*, bool charging, uint16_t percent) = nullptr,
+                           void* context = nullptr, void (*afterPoll)(void*, const ChargerStatus&) = nullptr) const;
 #endif
 
   // Get battery percentage (range 0-100)
   uint16_t getBatteryPercentage() const;
+  // A failed reading is distinct from a true 0%; does not change the UI estimate.
+  bool readBatteryPercentage(uint16_t& percent) const;
 
 #if CROSSINK_BATTERY_DIAG_LOG
-  // Raw battery telemetry for the diagnostic log, kept behind the flag so
-  // shipping builds carry neither the struct nor the extra I2C traffic.
+  // Raw battery telemetry. The logger only samples when the user opts in.
   struct BatteryDiagnostics {
     uint16_t soc = 0;         // 0-100, as reported by the backend
     uint16_t millivolts = 0;  // cell voltage; gauge boards report it directly
@@ -102,9 +108,9 @@ class HalPowerManager {
   };
 
   // Samples the battery backend directly, bypassing getBatteryPercentage()'s
-  // poll cache and smoothing so every row is a fresh read. Returns false when
+  // poll cache and smoothing, or reuse the charger sample from this USB poll. Returns false when
   // the active board reports no battery telemetry at all.
-  bool getBatteryDiagnostics(BatteryDiagnostics& out) const;
+  bool getBatteryDiagnostics(BatteryDiagnostics& out, const ChargerStatus* observed = nullptr) const;
 #endif
 
   // RAII helper class to manage power saving locks

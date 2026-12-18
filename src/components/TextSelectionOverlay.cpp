@@ -6,6 +6,7 @@
 #include <I18n.h>
 
 #include <algorithm>
+#include <iterator>
 
 #include "UIScale.h"
 #include "UITheme.h"
@@ -14,10 +15,10 @@
 namespace TextSelectionOverlay {
 namespace fui = freeink::ui;
 namespace {
-// Device pixels. The hit size keeps handles at roughly 7 mm on current panels.
+// Device pixels. Keep the visible handle compact while leaving room for a fingertip.
 constexpr int kStemWidth = 3;
 constexpr int kDotSize = 16;
-constexpr int kHandleHitSize = 60;
+constexpr int kHandleHitSize = 72;
 constexpr int kBarMinHeight = 56;
 constexpr int kBarPaddingY = 10;
 constexpr int kSegmentMinWidth = 116;
@@ -85,19 +86,31 @@ Handle handle(const Rect safe, const Rect word, const bool onLeft, const bool is
       std::clamp(isStart ? stemTop - kDotSize + 1 : stemBottom - 1, static_cast<int>(safe.y), safe.bottom() - kDotSize);
   result.dot = makeRect(dotX, dotY, kDotSize, kDotSize);
 
-  // Split the touch area at the word's middle so a one-word selection's start
-  // and end handles never overlap.
-  const int wordMiddle = word.y + word.height / 2;
   const int dotMiddle = dotY + kDotSize / 2;
-  const int hitTop = isStart ? std::min(dotMiddle - kHandleHitSize / 2, dotY) : wordMiddle;
-  const int hitBottom = isStart ? wordMiddle : std::max(dotMiddle + kHandleHitSize / 2, dotY + kDotSize);
+  const int hitTop = std::min(stemTop, dotMiddle - kHandleHitSize / 2);
+  const int hitBottom = std::max(stemBottom, dotMiddle + kHandleHitSize / 2);
   result.hit = clipTo(makeRect(middleX - kHandleHitSize / 2, hitTop, kHandleHitSize, hitBottom - hitTop), safe);
   return result;
 }
 
+const Handle* handleAt(const Layout& layout, const int x, const int y) {
+  const bool start = layout.start.hit.contains(x, y);
+  const bool end = layout.end.hit.contains(x, y);
+  if (!start) return end ? &layout.end : nullptr;
+  if (!end) return &layout.start;
+  // Overlapping fingertip targets are common on a short word. Pick the closest ink.
+  const auto distance = [x, y](const Rect rect) {
+    const int dx = x - std::clamp(x, static_cast<int>(rect.x), rect.right() - 1);
+    const int dy = y - std::clamp(y, static_cast<int>(rect.y), rect.bottom() - 1);
+    return dx * dx + dy * dy;
+  };
+  const auto score = [&](const Handle& handle) { return std::min(distance(handle.dot), distance(handle.stem)); };
+  return score(layout.start) < score(layout.end) ? &layout.start : &layout.end;
+}
+
 void placeActions(const GfxRenderer& renderer, Layout& layout, Rect firstWord, Rect lastWord,
                   const bool lookupAvailable) {
-  for (auto& action : layout.actions) action = {};
+  std::fill(std::begin(layout.actions), std::end(layout.actions), Rect{});
   layout.bar = {};
   layout.showPointer = false;
   layout.showIcons = true;
@@ -119,7 +132,8 @@ void placeActions(const GfxRenderer& renderer, Layout& layout, Rect firstWord, R
   // Long translations shrink the segments evenly and wrap to two lines.
   int lines = 1;
   if (total > safe.width) {
-    for (auto& width : widths) width = width * safe.width / total;
+    std::transform(std::begin(widths), std::end(widths), std::begin(widths),
+                   [&](const int width) { return width * safe.width / total; });
     total = safe.width;
     lines = 2;
     // The SDK centers icon + label on one line, so a wrapped label drops its icon.
@@ -161,10 +175,8 @@ void placeActions(const GfxRenderer& renderer, Layout& layout, Rect firstWord, R
     };
     const auto hidesHandle = [&](const int x, const int y) {
       const auto bar = makeRect(x, y, barWidth, barHeight);
-      for (const auto* handle : {&layout.start, &layout.end}) {
-        if (overlaps(bar, handle->dot) || overlaps(bar, handle->stem)) return true;
-      }
-      return false;
+      const auto covers = [&](const Handle& grip) { return overlaps(bar, grip.dot) || overlaps(bar, grip.stem); };
+      return covers(layout.start) || covers(layout.end);
     };
     const auto clampY = [&](const int y) { return std::clamp(y, static_cast<int>(safe.y), safe.bottom() - barHeight); };
     // Screen edges first; then just inside the first or last selected line,
@@ -221,10 +233,10 @@ void draw(const GfxRenderer& renderer, const Layout& layout, const bool showActi
   fui::GfxRendererFrame<actionCount> ui(renderer, spec.smallFontId, spec.bodyFontId, spec.titleFontId);
   const auto black = fui::Paint::solid(fui::Color::Black);
   const auto white = fui::Paint::solid(fui::Color::White);
-  for (const auto* handle : {&layout.start, &layout.end}) {
-    if (handle->empty()) continue;
-    ui.target.fill(handle->stem, black);
-    ui.target.fill(handle->dot, black, kDotSize / 2);
+  for (const auto* grip : {&layout.start, &layout.end}) {
+    if (grip->empty()) continue;
+    ui.target.fill(grip->stem, black);
+    ui.target.fill(grip->dot, black, kDotSize / 2);
   }
   if (!showActions || layout.bar.empty()) return;
 

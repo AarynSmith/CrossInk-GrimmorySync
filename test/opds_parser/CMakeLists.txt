@@ -2,6 +2,9 @@ add_executable(OpdsParserTest
   OpdsParserTest.cpp
   OpdsJsonParserTest.cpp
   OpdsUrlTest.cpp
+  OpdsDiscoveryTest.cpp
+  ${REPO_ROOT}/lib/OpdsParser/OpenSearchDescParser.cpp
+  ${REPO_ROOT}/lib/OpdsParser/OpdsAuthChallenge.cpp
   ${REPO_ROOT}/src/util/UrlUtils.cpp
   ${REPO_ROOT}/lib/OpdsParser/OpdsSearchTemplate.cpp
   ${REPO_ROOT}/lib/OpdsParser/OpdsJsonParser.cpp
@@ -38,3 +41,6 @@ add_test(NAME OpdsFeedRecoveryRegression
 
 add_test(NAME UpstreamConfirmationRegression
   COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/test/scripts/test_upstream_confirmations.py)
+
+add_test(NAME OpdsProgressRefreshRegression
+  COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/test/scripts/test_opds_progress_refresh.py)
