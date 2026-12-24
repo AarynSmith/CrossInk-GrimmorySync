@@ -9,6 +9,7 @@ void GrimmoryCredentialStore::toJson(JsonDocument& doc) const {
   doc["serverUrl"] = getServerUrl();
   doc["syncStatsEnabled"] = getSyncStatsEnabled();
   doc["syncShelvesEnabled"] = getSyncShelvesEnabled();
+  doc["syncOnSleep"] = getSyncOnSleep();
   doc["targetShelfId"] = targetShelfId;
   doc["targetShelfName"] = targetShelfName;
   doc["syncBehavior"] = static_cast<uint8_t>(getSyncBehavior());
@@ -28,6 +29,7 @@ bool GrimmoryCredentialStore::fromJson(JsonVariantConst doc) {
   setServerUrl(doc["serverUrl"] | "");
   setSyncStatsEnabled(doc["syncStatsEnabled"] | true);
   setSyncShelvesEnabled(doc["syncShelvesEnabled"] | true);
+  setSyncOnSleep(doc["syncOnSleep"] | false);
   setTargetShelf(doc["targetShelfId"] | (int64_t)-1, doc["targetShelfName"] | "");
 
   const uint8_t behavior = doc["syncBehavior"] | static_cast<uint8_t>(GrimmorySyncBehavior::SMART);
@@ -71,6 +73,7 @@ std::string GrimmoryCredentialStore::getBaseUrl() const {
 }
 
 void GrimmoryCredentialStore::setSyncStatsEnabled(bool enabled) { syncStatsEnabled = enabled; }
+void GrimmoryCredentialStore::setSyncOnSleep(bool enabled) { syncOnSleep = enabled; }
 
 void GrimmoryCredentialStore::setSyncShelvesEnabled(bool enabled) { syncShelvesEnabled = enabled; }
 

@@ -108,7 +108,7 @@ const MODAL_OUTSIDE_CLICK_FNS = { ...MODAL_CANCEL_FNS, uploadModal: closeUploadM
 
 async function hydrate() {
   // Fetch CrossInk version
-  fetchVersion();
+  ensureDeviceStatus();
 
   // Dismiss only clicks that also began on the backdrop (CrossPoint #3931).
   document.querySelectorAll(".modal-overlay").forEach(function (overlay) {
@@ -271,7 +271,7 @@ function renderFileTable() {
         fileTableContent += `<td><span class="file-icon">📁</span><a href="/files?path=${encodeURIComponent(folderPath)}" class="folder-link">${escapeHtml(file.name)}</a></td>`;
         fileTableContent += '<td><span class="folder-badge">FOLDER</span></td>';
         fileTableContent += "<td>-</td>";
-        fileTableContent += `<td class="actions-col"><div class="action-icon-group"><button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(folderPath)}" data-is-folder="true" title="Delete folder">🗑️</button></div></td>`;
+        fileTableContent += `<td class="actions-col"><div class="action-icon-group"><button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(folderPath)}" data-is-folder="true" title="Delete Folder">🗑️</button></div></td>`;
         fileTableContent += "</tr>";
       } else {
         let filePath = currentPath;
@@ -294,9 +294,9 @@ function renderFileTable() {
           : `<td>${escapeHtml(file.name.split(".").pop().toUpperCase())}</td>`;
         fileTableContent += `<td>${formatFileSize(file.size)}</td>`;
         fileTableContent += `<td class="actions-col"><div class="action-icon-group">`;
-        fileTableContent += `<button class="move-btn file-action-btn" data-action="move" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Move file">📂</button>`;
-        fileTableContent += `<button class="rename-btn file-action-btn" data-action="rename" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Rename file">✏️</button>`;
-        fileTableContent += `<button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" data-is-folder="false" title="Delete file">🗑️</button>`;
+        fileTableContent += `<button class="move-btn file-action-btn" data-action="move" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Move File">📂</button>`;
+        fileTableContent += `<button class="rename-btn file-action-btn" data-action="rename" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Rename File">✏️</button>`;
+        fileTableContent += `<button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" data-is-folder="false" title="Delete File">🗑️</button>`;
         fileTableContent += `</div></td>`;
         fileTableContent += "</tr>";
       }
@@ -1579,6 +1579,9 @@ const X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE = 1500;
 // Dynamic conversion settings (updated by UI)
 let DEVICE_TARGET = "auto"; // 'auto' | 'X4' | 'X3'
 let DETECTED_DEVICE = null; // populated from /api/status
+let deviceSupportsEmbeddedFonts = false;
+let deviceStatusPromise = null;
+let removeEmbeddedFontsOverride = null;
 let ACTIVE_DEVICE = DEFAULT_DEVICE;
 let MAX_WIDTH = DEFAULT_MAX_WIDTH;
 let MAX_HEIGHT = DEFAULT_MAX_HEIGHT;
@@ -1592,7 +1595,6 @@ const DEFAULT_UPLOAD_SETTINGS = Object.freeze({
   renameFromMetadata: false,
   splitLongSections: true,
   preserveCoverColor: true,
-  removeEmbeddedFonts: true,
   quality: DEFAULT_JPEG_QUALITY,
   referenceCharacters: X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE,
   deviceTarget: "auto",
@@ -1608,7 +1610,7 @@ function getCurrentUploadSettings() {
     renameFromMetadata: !!document.getElementById("renameFromMetadataToggle")?.checked,
     splitLongSections: !!document.getElementById("splitLongSectionsToggle")?.checked,
     preserveCoverColor: !!document.getElementById("preserveCoverColorToggle")?.checked,
-    removeEmbeddedFonts: !!document.getElementById("removeEmbeddedFontsToggle")?.checked,
+    removeEmbeddedFonts: removeEmbeddedFontsOverride ?? undefined,
     quality: parseInt(document.getElementById("qualitySlider")?.value || JPEG_QUALITY, 10),
     referenceCharacters: parseInt(
       document.getElementById("referenceCharactersInput")?.value || X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE,
@@ -1629,7 +1631,9 @@ function applyUploadSettings(settings = {}) {
     document.getElementById("renameFromMetadataToggle").checked = !!merged.renameFromMetadata;
     document.getElementById("splitLongSectionsToggle").checked = !!merged.splitLongSections;
     document.getElementById("preserveCoverColorToggle").checked = !!merged.preserveCoverColor;
-    document.getElementById("removeEmbeddedFontsToggle").checked = !!merged.removeEmbeddedFonts;
+    // Existing remembered booleans are choices; a missing value follows this device.
+    removeEmbeddedFontsOverride = typeof settings.removeEmbeddedFonts === "boolean" ? settings.removeEmbeddedFonts : null;
+    updateEmbeddedFontToggle();
     document.getElementById("export-log-checkbox").checked = !!merged.exportLog;
     document.getElementById("rememberUploadSettings").checked = !!settings.rememberSettings;
     document.getElementById("referenceCharactersInput").value = normalizedReferenceCharactersPerPage(
@@ -1700,13 +1704,36 @@ const exportLogCheckbox = document.getElementById("export-log-checkbox");
 // CrossInk version (fetched from API)
 let crosspointVersion = "Unknown";
 
-// Fetch version from API
+function shouldRemoveEmbeddedFonts() {
+  return removeEmbeddedFontsOverride ?? !deviceSupportsEmbeddedFonts;
+}
+
+function updateEmbeddedFontToggle() {
+  const toggle = document.getElementById("removeEmbeddedFontsToggle");
+  if (toggle) toggle.checked = shouldRemoveEmbeddedFonts();
+}
+
+function setRemoveEmbeddedFonts(value) {
+  removeEmbeddedFontsOverride = value;
+  updateUploadSettingsPersistence();
+}
+
+function ensureDeviceStatus() {
+  deviceStatusPromise ??= fetchVersion();
+  return deviceStatusPromise;
+}
+
+// A slow or unavailable device must not block optimization indefinitely.
 async function fetchVersion() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const response = await fetch("/api/status");
+    const response = await fetch("/api/status", { signal: controller.signal });
     if (response.ok) {
       const data = await response.json();
       crosspointVersion = data.version || "Unknown";
+      deviceSupportsEmbeddedFonts = data.embeddedFonts === true;
+      updateEmbeddedFontToggle();
       if (data.device === "X3" || data.device === "X4") {
         DETECTED_DEVICE = data.device;
         applyDeviceTarget();
@@ -1714,6 +1741,8 @@ async function fetchVersion() {
     }
   } catch (e) {
     console.error("Failed to fetch version:", e);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -2501,7 +2530,12 @@ function stripComments(xml) {
 
     if (xml.startsWith("<!--", next)) {
       const close = xml.indexOf("-->", next + 4);
-      const end = close < 0 ? xml.length : close + 3;
+      if (close < 0) {
+        // Leave ambiguous content intact; the XHTML repair must see the open comment.
+        out.push(xml.slice(next));
+        break;
+      }
+      const end = close + 3;
       count++;
       bytes += encoder.encode(xml.slice(next, end)).length;
       index = end;
@@ -2549,6 +2583,249 @@ function safeSerialize(doc, originalContent) {
   result = result.replace(/ ns\d+:/g, " ");
 
   return result;
+}
+
+const HTML_VOID_ELEMENTS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr"
+]);
+const HTML_RAW_TEXT_ELEMENTS = new Set([
+  "style", "xmp", "iframe", "noembed", "noframes"
+]);
+const HTML_RCDATA_ELEMENTS = new Set(["title", "textarea"]);
+const HTML_UNSAFE_REPAIR_ELEMENTS = new Set(["script", "plaintext", "frameset", "noscript", "select", "form", "template"]);
+const HTML_FOREIGN_INTEGRATION_POINTS = new Set(["foreignobject", "desc", "title", "mi", "mo", "mn", "ms", "mtext", "annotation-xml"]);
+const HTML_STRIPS_FIRST_NEWLINE = new Set(["pre", "listing", "textarea"]);
+const XHTML_START_TAG_RE = /<([A-Za-z][A-Za-z0-9:._-]*)(?=[\s/>]|$)/y;
+const XHTML_END_TAG_RE = /<\/([A-Za-z][A-Za-z0-9:._-]*)[\t\n\f\r ]*>/y;
+
+/**
+ * Prepare XHTML source for HTML5 parsing without silent data loss:
+ * - Strip the leading XML declaration before parsing (restored when serializing).
+ * - Convert CDATA sections to escaped text (or unwrap safely inside HTML raw-text tags).
+ * - Expand XML self-closing non-void elements (<title/> -> <title></title>) so
+ *   HTML5 does not ignore the slash and swallow subsequent chapter content.
+ * - Decline constructs that can swallow or silently rewrite content in HTML mode,
+ *   including scripts, processing instructions, internal DTDs, and unclosed raw text.
+ */
+function prepareXhtmlForHtmlParser(xhtml) {
+  const src = xhtml.replace(/^\s*<\?xml\s[\s\S]*?\?>\s*/i, "");
+  const out = [];
+  let i = 0;
+  let foreignDepth = 0;
+
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    if (lt < 0) {
+      out.push(src.slice(i));
+      break;
+    }
+    if (lt > i) out.push(src.slice(i, lt));
+
+    if (src.startsWith("<!--", lt)) {
+      const close = src.indexOf("-->", lt + 4);
+      if (close < 0) return null;
+      out.push(src.slice(lt, close + 3));
+      i = close + 3;
+      continue;
+    }
+
+    if (src.startsWith("<![CDATA[", lt)) {
+      const close = src.indexOf("]]>", lt + 9);
+      if (close < 0) return null;
+      out.push(xmlEscape(src.slice(lt + 9, close)));
+      i = close + 3;
+      continue;
+    }
+
+    if (src.startsWith("<?", lt)) return null;
+
+    if (src[lt + 1] === "!") {
+      if (!/^<!doctype(?=[\s>]|$)/i.test(src.slice(lt, lt + 10))) return null;
+      let j = lt + 9;
+      let quote = "";
+      while (j < src.length) {
+        const ch = src[j];
+        if (quote) {
+          if (ch === quote) quote = "";
+        } else if (ch === "\"" || ch === "'") {
+          quote = ch;
+        } else if (ch === "[") {
+          return null;
+        } else if (ch === ">") {
+          break;
+        }
+        j++;
+      }
+      if (j >= src.length) return null;
+      out.push(src.slice(lt, j + 1));
+      i = j + 1;
+      continue;
+    }
+
+    if (src[lt + 1] === "/") {
+      XHTML_END_TAG_RE.lastIndex = lt;
+      const closeMatch = XHTML_END_TAG_RE.exec(src);
+      if (closeMatch) {
+        const lowerClose = closeMatch[1].toLowerCase();
+        if (foreignDepth > 0 && (lowerClose === "svg" || lowerClose === "math")) {
+          foreignDepth--;
+        }
+        out.push(closeMatch[0]);
+        i = lt + closeMatch[0].length;
+        continue;
+      }
+      out.push("<");
+      i = lt + 1;
+      continue;
+    }
+
+    XHTML_START_TAG_RE.lastIndex = lt;
+    const nameMatch = XHTML_START_TAG_RE.exec(src);
+    if (!nameMatch) {
+      out.push("<");
+      i = lt + 1;
+      continue;
+    }
+
+    const tagName = nameMatch[1];
+    const lowerName = tagName.toLowerCase();
+    if (HTML_UNSAFE_REPAIR_ELEMENTS.has(lowerName)
+        || (foreignDepth > 0 && HTML_FOREIGN_INTEGRATION_POINTS.has(lowerName))) return null;
+    let j = lt + 1 + tagName.length;
+    let quote = "";
+    let afterEq = false;
+    let inUnquotedVal = false;
+    while (j < src.length) {
+      const ch = src[j];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === ">") {
+        break;
+      } else if (ch === "<") {
+        return null;
+      } else if (ch === "\"" || ch === "'") {
+        if (afterEq) {
+          quote = ch;
+          afterEq = false;
+        } else if (!inUnquotedVal) {
+          quote = ch;
+        }
+      } else if (ch === "=") {
+        if (!inUnquotedVal) afterEq = true;
+      } else if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+        inUnquotedVal = false;
+      } else if (afterEq) {
+        afterEq = false;
+        inUnquotedVal = true;
+      }
+      j++;
+    }
+    if (j >= src.length) return null;
+
+    const isSelfClosing = src[j - 1] === "/" && !inUnquotedVal;
+    if (isSelfClosing) {
+      if (foreignDepth > 0 || lowerName === "svg" || lowerName === "math" || HTML_VOID_ELEMENTS.has(lowerName)) {
+        out.push(src.slice(lt, j + 1));
+      } else {
+        out.push(src.slice(lt, j - 1).trimEnd() + "></" + tagName + ">");
+      }
+      i = j + 1;
+      continue;
+    }
+
+    out.push(src.slice(lt, j + 1));
+    i = j + 1;
+
+    if (lowerName === "svg" || lowerName === "math") {
+      foreignDepth++;
+      continue;
+    }
+    if (foreignDepth > 0) continue;
+    // In HTML mode the parser drops a leading line break in these elements.
+    // Add one for the parser to consume, regardless of how the original begins.
+    if (HTML_STRIPS_FIRST_NEWLINE.has(lowerName)) out.push("\n");
+
+    const isRawText = HTML_RAW_TEXT_ELEMENTS.has(lowerName);
+    const isRcdata = HTML_RCDATA_ELEMENTS.has(lowerName);
+    if (isRawText || isRcdata) {
+      const closeRe = new RegExp("</" + lowerName + "(?=[\\t\\n\\f\\r />])", "gi");
+      let bodyStart = i;
+      let closed = false;
+      while (bodyStart < src.length) {
+        closeRe.lastIndex = bodyStart;
+        const closeMatch = closeRe.exec(src);
+        const closeAt = closeMatch ? closeMatch.index : -1;
+        const cdataOffset = src.slice(bodyStart, closeAt < 0 ? src.length : closeAt).indexOf("<![CDATA[");
+
+        if (cdataOffset >= 0) {
+          const cdataAt = bodyStart + cdataOffset;
+          const cdataEnd = src.indexOf("]]>", cdataAt + 9);
+          if (cdataEnd < 0) return null;
+          out.push(src.slice(bodyStart, cdataAt));
+          const payload = src.slice(cdataAt + 9, cdataEnd);
+          if (isRawText) {
+            closeRe.lastIndex = 0;
+            if (closeRe.test(payload)) return null;
+            out.push(payload);
+          } else {
+            out.push(xmlEscape(payload));
+          }
+          bodyStart = cdataEnd + 3;
+          continue;
+        }
+
+        if (closeAt < 0) return null;
+        const closeGt = src.indexOf(">", closeAt + 2 + lowerName.length);
+        if (closeGt < 0) return null;
+        out.push(src.slice(bodyStart, closeGt + 1));
+        i = closeGt + 1;
+        closed = true;
+        break;
+      }
+      if (!closed) return null;
+    }
+  }
+
+  return out.join("");
+}
+
+/**
+ * Repair malformed XHTML (e.g. unclosed tags, bare & or void elements) by
+ * reparsing through the browser's HTML5 parser and serializing back to XML.
+ * Returns text only if the result passes strict XHTML parsing.
+ */
+function repairMalformedXhtml(xhtml, originalContent, parser) {
+  const htmlInput = prepareXhtmlForHtmlParser(xhtml);
+  if (htmlInput === null) return null;
+  const htmlDoc = parser.parseFromString(htmlInput, "text/html");
+  const repaired = serializeRepairedXhtml(htmlDoc, originalContent);
+  const xmlDoc = parser.parseFromString(repaired, "application/xhtml+xml");
+  if (hasXmlParserError(xmlDoc) || xmlDoc.documentElement?.namespaceURI !== "http://www.w3.org/1999/xhtml") {
+    return null;
+  }
+  return repaired;
+}
+
+function hasXmlParserError(doc) {
+  // Firefox uses a dedicated namespace; Chromium injects an error block before the XHTML content.
+  const root = doc.documentElement;
+  return !root || root.localName === "parsererror" ||
+    doc.getElementsByTagNameNS("http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror").length > 0 ||
+    root.firstElementChild?.localName === "parsererror" ||
+    (root.firstElementChild?.localName === "body" && root.firstElementChild.firstElementChild?.localName === "parsererror"
+      && root.firstElementChild.firstElementChild.firstElementChild?.localName === "h3");
+}
+
+function serializeRepairedXhtml(doc, originalContent) {
+  // Keep namespace prefixes intact so the repaired chapter remains valid XML.
+  const xmlDeclaration = /^\s*(<\?xml\s[^?]*\?>)\s*/;
+  const serialized = new XMLSerializer().serializeToString(doc);
+  const declaration = originalContent.match(xmlDeclaration);
+  if (!declaration) return serialized;
+  // JSZip writes strings as UTF-8, including chapters originally decoded from legacy encodings.
+  const utf8Declaration = declaration[1].replace(/(\bencoding\s*=\s*)(["'])[^"']*\2/i, '$1"UTF-8"');
+  return utf8Declaration + "\n" + serialized.replace(xmlDeclaration, "");
 }
 
 function findXmlDoctypeEnd(content, start) {
@@ -3784,9 +4061,7 @@ function ensureCoverMetaRegex(o) {
   return { o, fixed: false };
 }
 
-function flattenCanvasAlpha(ctx, width, height) {
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const data = imageData.data;
+function flattenCanvasAlpha(data) {
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] === 255) continue;
     const a = data[i + 3] / 255;
@@ -3795,21 +4070,58 @@ function flattenCanvasAlpha(ctx, width, height) {
     data[i + 2] = Math.round(data[i + 2] * a + 255 * (1 - a));
     data[i + 3] = 255;
   }
-  ctx.putImageData(imageData, 0, 0);
 }
 
-// Apply grayscale to canvas image data
-function applyGrayscale(ctx, width, height) {
-  flattenCanvasAlpha(ctx, width, height);
-  if (!ENABLE_GRAYSCALE) return;
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const data = imageData.data;
+// Match Inky desktop's 1% autocontrast followed by a 1.2x boost around the stretched mean.
+function applyImageContrast(data) {
+  const histogram = new Uint32Array(256);
+  const pixelCount = data.length / 4;
   for (let i = 0; i < data.length; i += 4) {
-    const gray = Math.round(data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114);
+    // Pillow RGB-to-L luminance coefficients, scaled by 65536.
+    const gray = (19595 * data[i] + 38470 * data[i + 1] + 7471 * data[i + 2] + 32768) >> 16;
     data[i] = gray;
-    data[i + 1] = gray;
-    data[i + 2] = gray;
+    histogram[gray]++;
   }
+
+  const cutoff = Math.floor(pixelCount / 100);
+  let low = 0;
+  let high = 255;
+  let skipped = 0;
+  while (low < 255 && skipped + histogram[low] <= cutoff) {
+    skipped += histogram[low];
+    low++;
+  }
+  skipped = 0;
+  while (high > 0 && skipped + histogram[high] <= cutoff) {
+    skipped += histogram[high];
+    high--;
+  }
+
+  const tones = new Uint8ClampedArray(256);
+  const scale = high > low ? 255 / (high - low) : 1;
+  let sum = 0;
+  for (let gray = 0; gray < 256; gray++) {
+    tones[gray] = high > low ? Math.trunc(gray * scale - low * scale) : gray;
+    sum += tones[gray] * histogram[gray];
+  }
+  const mean = Math.round(sum / pixelCount);
+  // Pillow blends in single precision, then truncates to an 8-bit sample.
+  const factor = Math.fround(1.2);
+  for (let gray = 0; gray < 256; gray++) {
+    tones[gray] = Math.trunc(Math.fround(mean + factor * (tones[gray] - mean)));
+  }
+  for (let i = 0; i < data.length; i += 4) {
+    const tone = tones[data[i]];
+    data[i] = tone;
+    data[i + 1] = tone;
+    data[i + 2] = tone;
+  }
+}
+
+function applyGrayscale(ctx, width, height) {
+  const imageData = ctx.getImageData(0, 0, width, height);
+  flattenCanvasAlpha(imageData.data);
+  if (ENABLE_GRAYSCALE) applyImageContrast(imageData.data);
   ctx.putImageData(imageData, 0, 0);
 }
 
@@ -4383,23 +4695,24 @@ function crossInkPxcStyle(rules, image) {
   return style;
 }
 
-function crossInkPxcLength(value, relative) {
+function crossInkPxcLength(value, relative, viewportWidth = relative) {
   if (!value) return undefined;
   const parsed = Number.parseFloat(value);
   if (!Number.isFinite(parsed)) return undefined;
-  if (value.endsWith("%") || value.endsWith("vw")) return Math.max(1, Math.round(relative * parsed / 100));
+  if (value.endsWith("vw")) return Math.max(1, Math.round(viewportWidth * parsed / 100));
+  if (value.endsWith("%")) return Math.max(1, Math.round(relative * parsed / 100));
   if (!value.endsWith("px") && !/^\d+(?:\.\d+)?$/.test(value)) return undefined;
   return Math.max(1, Math.round(parsed));
 }
 
-function crossInkPxcSize(width, height, style, viewportWidth, viewportHeight) {
-  let resolvedWidth = crossInkPxcLength(style.width, viewportWidth);
-  let resolvedHeight = crossInkPxcLength(style.height, viewportHeight);
+function crossInkPxcSize(width, height, style) {
+  let resolvedWidth = crossInkPxcLength(style.width, MAX_WIDTH);
+  let resolvedHeight = crossInkPxcLength(style.height, MAX_HEIGHT, MAX_WIDTH);
   if (!resolvedWidth && !resolvedHeight) return { width, height };
   if (!resolvedWidth) resolvedWidth = Math.max(1, Math.round(resolvedHeight * width / height));
   if (!resolvedHeight) resolvedHeight = Math.max(1, Math.round(resolvedWidth * height / width));
-  if (resolvedWidth > viewportWidth || resolvedHeight > viewportHeight) {
-    const scale = Math.min(viewportWidth / resolvedWidth, viewportHeight / resolvedHeight);
+  if (resolvedWidth > MAX_WIDTH || resolvedHeight > MAX_HEIGHT) {
+    const scale = Math.min(MAX_WIDTH / resolvedWidth, MAX_HEIGHT / resolvedHeight);
     resolvedWidth = Math.max(1, Math.round(resolvedWidth * scale));
     resolvedHeight = Math.max(1, Math.round(resolvedHeight * scale));
   }
@@ -4543,9 +4856,6 @@ async function buildCrossInkPxcSidecars(out, zip, xhtmlFiles) {
   }
   const entries = [];
   const seen = new Set();
-  // The display is landscape while the UI's conversion bounds are portrait.
-  const viewportWidth = MAX_HEIGHT;
-  const viewportHeight = MAX_WIDTH;
   for (const [xhtmlPath, xhtml] of Object.entries(xhtmlFiles)) {
     const doc = new DOMParser().parseFromString(xhtml, "text/html");
     const rules = [];
@@ -4564,7 +4874,7 @@ async function buildCrossInkPxcSidecars(out, zip, xhtmlFiles) {
         const sourceHeight = bitmap.height;
         if (bitmap.close) bitmap.close();
         if (!sourceWidth || !sourceHeight) continue;
-        const size = crossInkPxcSize(sourceWidth, sourceHeight, crossInkPxcStyle(rules, image), viewportWidth, viewportHeight);
+        const size = crossInkPxcSize(sourceWidth, sourceHeight, crossInkPxcStyle(rules, image));
         if (entries.length >= 256 || entries.some((e) => e.href === href) || !crossInkIndexPath(href, 128)) continue;
         const key = `${href}:${size.width}x${size.height}`;
         if (seen.has(key)) continue;
@@ -4698,7 +5008,7 @@ async function convertEpubFile(file, progressCallback) {
 
   const zip = await JSZip.loadAsync(file);
   await assertEpubHasNoContentEncryption(zip);
-  const removeEmbeddedFonts = document.getElementById("removeEmbeddedFontsToggle")?.checked ?? true;
+  const removeEmbeddedFonts = shouldRemoveEmbeddedFonts();
   if (removeEmbeddedFonts) await removeEmbeddedFontsFromZip(zip);
   const renamed = {};
   zip.forEach((p) => {
@@ -4839,12 +5149,28 @@ async function convertEpubFile(file, progressCallback) {
 
     // Use DOMParser for all img modifications: remove width/height and handle split images
     try {
-      const whitespaceGuard = protectWhitespaceOnlyTextNodes(t);
+      let whitespaceGuard = protectWhitespaceOnlyTextNodes(t);
       const parser = new DOMParser();
-      const doc = parser.parseFromString(whitespaceGuard.content, "application/xhtml+xml");
-      const parseError = doc.querySelector("parsererror");
+      let doc = parser.parseFromString(whitespaceGuard.content, "application/xhtml+xml");
+      let repaired = false;
+      if (hasXmlParserError(doc)) {
+        // HTML parsing treats whitespace differently in tables and before <body>.
+        // Only protect whitespace once the repaired text is back in XML mode.
+        const repairedText = repairMalformedXhtml(t, content, parser);
+        if (repairedText) {
+          const repairedGuard = protectWhitespaceOnlyTextNodes(repairedText);
+          const repairedDoc = parser.parseFromString(repairedGuard.content, "application/xhtml+xml");
+          if (!hasXmlParserError(repairedDoc)) {
+            t = repairedText;
+            whitespaceGuard = repairedGuard;
+            doc = repairedDoc;
+            repaired = true;
+            logFix("Malformed XHTML", escapeHtml(basename(xhtmlPath)));
+          }
+        }
+      }
 
-      if (!parseError) {
+      if (!hasXmlParserError(doc)) {
         let modified = false;
 
         // Remove width/height attributes from ALL img tags (dimensions may have changed)
@@ -4973,9 +5299,11 @@ async function convertEpubFile(file, progressCallback) {
           }
         }
 
-        // Only serialize if we made changes
         if (modified) {
-          t = whitespaceGuard.restore(safeSerialize(doc, whitespaceGuard.content));
+          const serialized = repaired
+            ? serializeRepairedXhtml(doc, whitespaceGuard.content)
+            : safeSerialize(doc, whitespaceGuard.content);
+          t = whitespaceGuard.restore(serialized);
         }
       } else {
         const fallback = rewriteImageSrcReferences(t, xhtmlPath, renamed, splitImages);
@@ -5085,7 +5413,7 @@ async function convertEpubFile(file, progressCallback) {
     const manifest = new TextEncoder().encode(JSON.stringify({
       format: "crossink-optimizer",
       version: 1,
-      target: { device: ACTIVE_DEVICE.toLowerCase(), width: MAX_HEIGHT, height: MAX_WIDTH, grayscaleLevels: 4 },
+      target: { device: ACTIVE_DEVICE.toLowerCase(), width: MAX_WIDTH, height: MAX_HEIGHT, grayscaleLevels: 4 },
       generator: "crossink-web-uploader",
       features: { htmlNormalized: true, fontsRemoved: removeEmbeddedFonts, cssFlattened: false, xLocations: true, prebuiltPxc: imageCacheEntries.length > 0 },
       images: imageCacheEntries,
@@ -5187,7 +5515,15 @@ function getWsUrl() {
 // Upload file via WebSocket (faster, binary protocol)
 function uploadFileWebSocket(file, onProgress, onComplete, onError) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(getWsUrl());
+    let ws;
+    try {
+      ws = new WebSocket(getWsUrl());
+    } catch (err) {
+      // Browsers can refuse ws:// from an HTTPS page before a socket exists.
+      console.error("[WS] Could not open:", err);
+      reject(new Error("WebSocket connection failed"));
+      return;
+    }
     currentUploadWs = ws;
     let uploadStarted = false;
     let sendingChunks = false;
@@ -5466,7 +5802,7 @@ async function uploadFile() {
       });
     }
 
-    const methodText = useWebSocket ? " [WS]" : " [HTTP]";
+    let methodText = useWebSocket ? " [WS]" : " [HTTP]";
     const stageText = needsConversion ? "Converting & uploading" : "Uploading";
     progressText.style.color = "";
     progressText.textContent = `${stageText} ${file.name} (${currentIndex + 1}/${files.length})${methodText}`;
@@ -5552,6 +5888,11 @@ async function uploadFile() {
         const origFileSize = file.size;
 
         try {
+          if (removeEmbeddedFontsOverride === null) await ensureDeviceStatus();
+          if (operationCancelled) {
+            if (uploadGeneration === myGeneration) restoreAfterCancel();
+            return;
+          }
           const convertedBlob = await convertEpubFile(file, (percent) => {
             // Pass current quality setting to converter
             progressFill.style.width = percent * 0.5 + "%"; // Conversion takes first 50%
@@ -5590,7 +5931,17 @@ async function uploadFile() {
       }
 
       if (useWebSocket) {
-        await uploadFileWebSocket(file, onProgress, null, null);
+        try {
+          await uploadFileWebSocket(file, onProgress, null, null);
+        } catch (error) {
+          if (operationCancelled || error.message !== "WebSocket connection failed") throw error;
+          // Only failures before a transfer starts may retry via HTTP.
+          console.log("WebSocket failed, falling back to HTTP");
+          useWebSocket = false;
+          methodText = " [HTTP]";
+          progressText.textContent = `${stageText} ${file.name} (${currentIndex + 1}/${files.length})${methodText}`;
+          await uploadFileHTTP(file, onProgress, null, null);
+        }
       } else {
         await uploadFileHTTP(file, onProgress, null, null);
       }
@@ -5609,20 +5960,7 @@ async function uploadFile() {
         logError(`Upload failed: ${error.message}`);
       }
 
-      if (useWebSocket && error.message === "WebSocket connection failed") {
-        // Fall back to HTTP for all subsequent uploads
-        console.log("WebSocket failed, falling back to HTTP");
-        useWebSocket = false;
-        // Retry this file with HTTP
-        try {
-          await uploadFileHTTP(file, onProgress, null, null);
-          onComplete();
-        } catch (httpError) {
-          onError(httpError.message);
-        }
-      } else {
-        onError(error.message);
-      }
+      onError(error.message);
     }
   }
 

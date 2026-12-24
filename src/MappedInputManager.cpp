@@ -12,6 +12,8 @@
 #include "DeviceCapabilities.h"
 #include "GlobalActions.h"
 #if CROSSINK_APP_CAP_TOUCH
+#include <CrossInkHalFrontlight.h>
+
 #include "components/TouchRegistry.h"
 #endif
 #include "components/UITheme.h"
@@ -197,6 +199,19 @@ MappedInputManager::Button MappedInputManager::sliderIncreaseButton() const {
   return horizontal ? Button::Down : Button::Up;
 }
 
+MappedInputManager::Button MappedInputManager::frontSliderIncreaseButton() const {
+  const auto orientation = static_cast<GfxRenderer::Orientation>(menuOrientation());
+  const bool clockwise = orientation == GfxRenderer::LandscapeClockwise;
+  if (!clockwise && orientation != GfxRenderer::LandscapeCounterClockwise) return Button::Right;
+
+  // Front hint slots are in portrait hardware order. That order runs down
+  // the screen in CW and up in CCW; compare actual assignments after remaps.
+  const auto left = mappedFrontButtonFor(Button::Left);
+  const auto right = mappedFrontButtonFor(Button::Right);
+  if (left > HalGPIO::BTN_RIGHT || right > HalGPIO::BTN_RIGHT || left == right) return Button::Right;
+  return (clockwise ? left < right : left > right) ? Button::Left : Button::Right;
+}
+
 uint8_t MappedInputManager::mappedSideButtonFor(const Button button) const {
   const ButtonIndex physical = button == Button::Up ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN;
   const uint8_t context = navigationContext.load(std::memory_order_relaxed);
@@ -298,6 +313,8 @@ uint8_t MappedInputManager::mappedFrontButtonFor(const Button button) const {
 
 bool MappedInputManager::shouldUsePowerAsConfirmFallback() const { return !readerMode || powerAsConfirmInReaderMode; }
 
+bool MappedInputManager::isSideButtonSwapActive() const { return mappedSideButtonFor(Button::Up) == HalGPIO::BTN_DOWN; }
+
 bool MappedInputManager::isFrontNavButtonSwapActive() const {
   const uint8_t context = navigationContext.load(std::memory_order_relaxed);
   if (context & MENU_MODE) {
@@ -328,11 +345,17 @@ bool MappedInputManager::hasTouchHardware() const { return gpio.hasTouch(); }
 
 bool MappedInputManager::supportsMultiTouch() const { return touchInputEnabled() && gpio.supportsMultiTouch(); }
 
-bool MappedInputManager::getTwoFingerTouch(int& x1, int& y1, int& x2, int& y2) const {
+bool MappedInputManager::getTwoFingerTouch(int& x1, int& y1, int& x2, int& y2,
+                                           TwoFingerTouchStatus* const status) const {
   if (!supportsMultiTouch()) return false;
 
   const auto touch = gpio.getTouchSnapshot();
+  if (status) status->reportedCount = touch.reportedCount;
   if (touch.count != 2 || touch.reportedCount != 2) return false;
+  if (status) {
+    status->firstId = touch.contacts[0].id;
+    status->secondId = touch.contacts[1].id;
+  }
 
   renderer.tapToLogical(touch.contacts[0].nx, touch.contacts[0].ny, x1, y1);
   renderer.tapToLogical(touch.contacts[1].nx, touch.contacts[1].ny, x2, y2);
@@ -429,7 +452,8 @@ bool MappedInputManager::wasScreenLongPress(int& x, int& y) const {
   if (!touchInputEnabled()) return false;
 #ifdef SIMULATOR
   if (suppressSimulatedTouchContact) return false;
-  if (simulatorTouch.pressed && !simulatorTouch.longPressFired && millis() - simulatorTouch.startedAt >= 500UL) {
+  if (simulatorTouch.pressed && !simulatorTouch.movedBeyondTapSlop && !simulatorTouch.longPressFired &&
+      millis() - simulatorTouch.startedAt >= 500UL) {
     simulatorTouch.longPressFired = true;
     x = simulatorTouch.startX;
     y = simulatorTouch.startY;
@@ -793,17 +817,7 @@ bool MappedInputManager::wasBackGesture() const {
 
 bool MappedInputManager::wasLeftEdgeGesture() const { return wasBackGesture(); }
 
-bool MappedInputManager::hasHomeKeyHardware() const {
-#ifdef SIMULATOR
-#ifdef SIMULATOR_DEVICE_X4_PRO
-  return true;
-#else
-  return false;
-#endif
-#else
-  return gpio.hasHomeKey();
-#endif
-}
+bool MappedInputManager::hasHomeKeyHardware() const { return gpio.hasHomeKey(); }
 
 bool MappedInputManager::wasTopEdgeDownSwipe() const {
   // Downward swipe starting at the top edge (mirror of the bottom-edge swipe).
@@ -834,51 +848,24 @@ bool MappedInputManager::wasBottomEdgeUpSwipe() const {
   return false;
 }
 
-// Picco shares the X4 Pro drawer layout without pretending to have a Home key.
-bool MappedInputManager::usesFrontlightSwipeLayout() const {
-#if FREEINK_DEVICE_PICCO
-  return true;
-#else
-  return hasHomeKeyHardware();
-#endif
-}
+// Outside books, a Home key or frontlight reserves the top edge for the
+// quick panel. Touch-only devices keep their existing top-edge menu gesture.
+bool MappedInputManager::usesFrontlightSwipeLayout() const { return hasHomeKeyHardware() || Frontlight.present(); }
 
-// Drawer-layout boards use the bottom edge for menus and the top for light controls.
 bool MappedInputManager::wasMenuGesture() const {
   return usesFrontlightSwipeLayout() ? wasBottomEdgeUpSwipe() : wasTopEdgeDownSwipe();
 }
 
-bool MappedInputManager::wasReaderMenuGesture() const {
-  const SwipeDir direction = wasSwipe();
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  return direction == SwipeDir::Up;
-#else
-  return usesFrontlightSwipeLayout() ? direction == SwipeDir::Up : direction == SwipeDir::Down;
-#endif
-}
+// All touch readers share the same drawer gestures, independent of hardware.
+bool MappedInputManager::wasReaderMenuGesture() const { return wasSwipe() == SwipeDir::Up; }
 
 bool MappedInputManager::wasReaderHomeGesture() const {
-  // Drawer-layout boards reserve upward reader swipes for the menu.
-  // X4 Pro retains its Home key; Picco uses the drawer's Home action.
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  // Sticky uses swipe up for the bottom reader drawer and swipe down for the
-  // reader-details panel. Home remains available from that panel's header.
-  return false;
-#else
-  if (usesFrontlightSwipeLayout()) {
-    return hasHomeKeyHardware() && wasHomeGesture();
-  }
-  return wasSwipe() == SwipeDir::Up;
-#endif
+  // Vertical swipes belong to the drawers; Home stays available from the top
+  // drawer's header and from a physical Home key when the device has one.
+  return hasHomeKeyHardware() && wasHomeGesture();
 }
 
-bool MappedInputManager::wasReaderLightPanelGesture() const {
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  return wasSwipe() == SwipeDir::Down;
-#else
-  return usesFrontlightSwipeLayout() && wasSwipe() == SwipeDir::Down;
-#endif
-}
+bool MappedInputManager::wasReaderLightPanelGesture() const { return wasSwipe() == SwipeDir::Down; }
 
 bool MappedInputManager::wasHomeGesture() const {
   if (!hasHomeKeyHardware()) return wasBottomEdgeUpSwipe();
@@ -1329,7 +1316,6 @@ void MappedInputManager::simulatorClearInputFrame() {
   const bool suppressedContactReleased = suppressSimulatedTouchContact && simulatorTouch.releasedThisFrame;
   simulatorTouch.pressedThisFrame = false;
   simulatorTouch.releasedThisFrame = false;
-  simulatorTouch.longPressFired = false;
   if (suppressedContactReleased) {
     suppressSimulatedTouchContact = false;
     suppressTouchTap = false;
@@ -1342,6 +1328,8 @@ void MappedInputManager::simulatorInjectTouchDown(const int x, const int y) {
   simulatorTouch.pressed = true;
   simulatorTouch.pressedThisFrame = true;
   simulatorTouch.releasedThisFrame = false;
+  simulatorTouch.longPressFired = false;
+  simulatorTouch.movedBeyondTapSlop = false;
   simulatorTouch.startX = x;
   simulatorTouch.startY = y;
   simulatorTouch.currentX = x;
@@ -1353,6 +1341,10 @@ void MappedInputManager::simulatorInjectTouchMove(const int x, const int y) {
   if (!simulatorTouch.pressed) return;
   simulatorTouch.currentX = x;
   simulatorTouch.currentY = y;
+  // Match the SDK's stationary long-press slop.
+  constexpr int kTapSlopPx = 28;
+  simulatorTouch.movedBeyondTapSlop |=
+      std::abs(x - simulatorTouch.startX) > kTapSlopPx || std::abs(y - simulatorTouch.startY) > kTapSlopPx;
 }
 
 void MappedInputManager::simulatorInjectTouchRelease(const int x, const int y) {

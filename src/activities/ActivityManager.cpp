@@ -12,6 +12,7 @@
 #include <FsHelpers.h>
 #include <HalPowerManager.h>
 #include <HalStorage.h>
+#include <I18n.h>
 #if defined(CROSSINK_LANGUAGE_BENCHMARK)
 #include <LanguageBenchmark.h>
 #endif
@@ -31,9 +32,11 @@
 #include "ReleaseNotes.h"
 #include "SilentRestart.h"
 #include "boot_sleep/BootActivity.h"
+#include "boot_sleep/ChargingBookPreparation.h"
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
 #include "components/TouchRegistry.h"
+#include "components/UITheme.h"
 #include "home/AlertActivity.h"
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
@@ -47,27 +50,22 @@
 #include "reader/BookReadingStats.h"
 #include "reader/BookStatsActivity.h"
 #include "reader/BookStatsTracking.h"
+#include "reader/EpubReaderActivity.h"
 #include "reader/GlobalReadingStats.h"
 #include "reader/ReaderActivity.h"
 #include "settings/OpdsServerListActivity.h"
 #include "settings/ReleaseNotesActivity.h"
 #include "settings/SettingsActivity.h"
+#include "util/BatteryDiagnosticLog.h"
 #include "util/FrontlightPanelActivity.h"
 #include "util/FullScreenMessageActivity.h"
+#include "util/PluginEvents.h"
 #include "util/SwipeAdjustment.h"
 #include "util/TwoFingerSwipe.h"
 
 namespace {
 constexpr uint32_t FILE_TRANSFER_MODE_MASK = 0xFF;
 constexpr uint32_t FILE_TRANSFER_RETURN_TO_READER = 1U << 8;
-
-constexpr bool hasStickyReaderDetailsPanel() {
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  return true;
-#else
-  return false;
-#endif
-}
 
 uint32_t fileTransferBootPayload(const NetworkMode mode, const bool returnToReader) {
   return static_cast<uint32_t>(mode) | (returnToReader ? FILE_TRANSFER_RETURN_TO_READER : 0);
@@ -108,8 +106,7 @@ FrontlightPanelContext buildFrontlightPanelContext(Activity& activity, GfxRender
     context.bookPath = currentPath;
     context.activeEpub = activity.isEpubReaderActivity() && currentEpubValid;
     if (activity.getFrontlightPanelBookDetails(context.bookDetails)) {
-      context.showReaderDetails =
-          shouldShowStickyReaderDetails(hasStickyReaderDetailsPanel(), Frontlight.present(), context.activeReaderBook);
+      context.showReaderDetails = shouldShowReaderDetails(Frontlight.present(), context.activeReaderBook);
       context.bookTitle = context.bookDetails.title;
     }
     if (context.showReadingStatsAction) context.readingStatsActivity = activity.createFrontlightReadingStatsActivity();
@@ -165,6 +162,9 @@ FrontlightPanelContext buildFrontlightPanelContext(Activity& activity, GfxRender
 bool openFrontlightPanel(Activity& activity, GfxRenderer& renderer, MappedInputManager& mappedInput,
                          const FrontlightDrawerState* restoredState = nullptr) {
   FrontlightPanelContext context = buildFrontlightPanelContext(activity, renderer, mappedInput);
+  // An unavailable/missing reader book must not fall back to light controls on
+  // a device without a frontlight.
+  if (!Frontlight.present() && !context.showReaderDetails) return false;
   if (restoredState) context.drawerState = *restoredState;
   auto panel = makeUniqueNoThrow<FrontlightPanelActivity>(renderer, mappedInput, std::move(context));
   if (!panel) {
@@ -298,7 +298,7 @@ uint8_t actionForTwoFingerDirection(const TwoFingerSwipe::Direction direction) {
 }
 
 #if CROSSINK_APP_CAP_TOUCH
-bool applyLiveTwoFingerLightSwipe(Activity& activity, MappedInputManager& mappedInput, GfxRenderer& renderer,
+bool applyLiveTwoFingerLightSwipe(Activity& activity, MappedInputManager& mappedInput, const GfxRenderer& renderer,
                                   ActivityManager& activityManager, LiveLightSwipeState& state,
                                   LiveLightSwipeState& edgeState) {
   int x1 = 0;
@@ -457,6 +457,14 @@ bool applyEdgeSlideAction(Activity& activity, MappedInputManager& mappedInput, A
 }
 #endif
 
+void cancelReaderPinch(Activity& activity) {
+#if CROSSINK_APP_CAP_TOUCH
+  activity.cancelPendingReaderPinch();
+#else
+  (void)activity;
+#endif
+}
+
 bool applyTwoFingerRotation(Activity& activity, MappedInputManager& mappedInput) {
   if (!SETTINGS.twoFingerRotationEnabled) return false;
   MappedInputManager::CompletedRotation completed;
@@ -468,6 +476,10 @@ bool applyTwoFingerRotation(Activity& activity, MappedInputManager& mappedInput)
 }  // namespace
 
 void ActivityManager::begin(const uint32_t renderTaskStackBytes) {
+  hasReaderRenderStack = renderTaskStackBytes >= ReaderRenderStackBytes;
+#if CROSSINK_APP_CAP_TOUCH
+  touchHardwareAvailable = mappedInput.hasTouchHardware();
+#endif
 #if CROSSINK_SCALABLE_FONTS
   ScalableFontAccess::configure(renderingMutex);
 #endif
@@ -482,7 +494,7 @@ void ActivityManager::begin(const uint32_t renderTaskStackBytes) {
                           &renderTaskHandle,  // Task handle
                           renderTaskCore  // Keep long renders/cover decodes off CPU 0's idle watchdog when available
   );
-  assert(renderTaskHandle != nullptr && "Failed to create render task");
+  assert(renderTaskHandle != nullptr);
   LOG_DBG("ACT", "Render task started with %lu-byte stack", static_cast<unsigned long>(renderTaskStackBytes));
 }
 
@@ -497,6 +509,14 @@ void ActivityManager::renderTaskLoop() {
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
     RenderLock lock;
+    const uint8_t work = queuedRenderWork.exchange(0);
+    if (!(work & FullRender)) {
+      if ((work & IdleRender) && currentActivity && !enteringActivity && canUpdateBackdropInPlace()) {
+        HalPowerManager::Lock powerLock;
+        currentActivity->renderIdle();
+      }
+      continue;
+    }
     if (enteringActivity && !entryRenderRequested) {
       requestedUpdate = true;
       continue;
@@ -507,13 +527,19 @@ void ActivityManager::renderTaskLoop() {
     if (currentActivity) {
       HalPowerManager::Lock powerLock;  // Ensure we don't go into low-power mode while rendering
       // Apply Night Mode to each activity's normal-polarity frame. SleepActivity
-      // preserves it only for Quick Resume and clears it for other sleep screens.
+      // preserves it for retained pages and clears it for generated sleep screens.
       display.setInverted(SETTINGS.screenInverted != 0);
 #if defined(CROSSINK_LANGUAGE_BENCHMARK)
       language_benchmark::beginFrame(currentActivity->name.c_str());
 #endif
       mappedInput.setMenuMode(currentActivity->usesMenuButtonOrientation());
+#if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
+      BatteryDiagnosticLog::beginDisplayFrame();
+#endif
       currentActivity->render(std::move(lock));
+#if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
+      BatteryDiagnosticLog::finishDisplayFrame();
+#endif
 #if defined(CROSSINK_LANGUAGE_BENCHMARK)
       language_benchmark::endFrame();
 #endif
@@ -532,20 +558,35 @@ void ActivityManager::renderTaskLoop() {
   }
 }
 
-void ActivityManager::loop() {
+bool ActivityManager::paintUsableBootScreen() {
+  // Splash -> Home and recovery -> file browser are deferred replacements.
+  // A notification from rendering a splash or a null activity is not health.
+  processPendingActivities();
+  return currentActivity && currentActivity->isUsableBootScreen() &&
+         requestUpdateAndWait() == RequestUpdateResult::Rendered;
+}
+
+void ActivityManager::loop(const bool isolatedInput) {
   if (currentActivity && currentActivity->requiresExclusiveStorageLoop()) {
     currentActivity->loop();
     // USB Drive normally restarts the device rather than replacing itself. The
     // pending-action fallthrough keeps the simulator's stub lifecycle usable.
     if (pendingAction == PendingAction::None) {
-      if (requestedUpdate.exchange(false) && renderTaskHandle) {
-        xTaskNotify(renderTaskHandle, 1, eIncrement);
-      }
+      if (requestedUpdate.exchange(false)) notifyRenderTask(FullRender);
       return;
     }
   }
 
 #if CROSSINK_APP_CAP_TOUCH
+  // Touch firmware can finish loading after the first wake render (EEGO A4).
+  // Rebuild the screen and its touch targets when readiness changes, without
+  // waiting for a navigation action or delaying the rest of boot.
+  const bool touchAvailable = mappedInput.hasTouchHardware();
+  if (touchHardwareAvailable != touchAvailable) {
+    touchHardwareAvailable = touchAvailable;
+    LOG_INF("ACT", "Touch hardware %s; refreshing activity", touchAvailable ? "ready" : "unavailable");
+    requestUpdate();
+  }
   if (edgeLightSwipe.active && edgeLightSwipe.owner != currentActivity.get())
     finishLiveLightSwipe(edgeLightSwipe, *this);
   if (twoFingerLightSwipe.tracking && twoFingerLightSwipe.owner != currentActivity.get())
@@ -559,7 +600,8 @@ void ActivityManager::loop() {
     }
     mappedInput.setPowerAsConfirmInReaderMode(currentActivity->allowPowerAsConfirmInReaderMode());
 
-    if (currentActivity->blocksGlobalInput()) {
+    if (isolatedInput || currentActivity->blocksGlobalInput()) {
+      cancelReaderPinch(*currentActivity);
 #if CROSSINK_APP_CAP_TOUCH
       if (edgeLightSwipe.active) finishLiveLightSwipe(edgeLightSwipe, *this);
       if (twoFingerLightSwipe.tracking) finishLiveLightSwipe(twoFingerLightSwipe, *this);
@@ -571,6 +613,7 @@ void ActivityManager::loop() {
       if (currentActivity->name != "FrontlightPanel" &&
           applyLiveTwoFingerLightSwipe(*currentActivity, mappedInput, renderer, *this, twoFingerLightSwipe,
                                        edgeLightSwipe)) {
+        cancelReaderPinch(*currentActivity);
         return;
       }
 #endif
@@ -578,12 +621,14 @@ void ActivityManager::loop() {
       // activity gestures. A rotation has priority over translation in the SDK,
       // so a contact sequence can trigger at most one action here.
       if (applyTwoFingerRotation(*currentActivity, mappedInput)) {
+        cancelReaderPinch(*currentActivity);
         return;
       }
 
       // The frontlight panel owns its own sliders.
       if (currentActivity->name != "FrontlightPanel" &&
           applyTwoFingerSwipeAction(*currentActivity, mappedInput, renderer, *this)) {
+        cancelReaderPinch(*currentActivity);
         return;
       }
 
@@ -599,11 +644,10 @@ void ActivityManager::loop() {
       const bool lightPanelGesture = currentActivity->usesFullScreenReaderVerticalSwipes()
                                          ? mappedInput.wasReaderLightPanelGesture()
                                          : mappedInput.wasLightPanelGesture();
-      if (supportsFrontlightDrawer(mappedInput.hasTouchHardware(), Frontlight.present(),
-                                   hasStickyReaderDetailsPanel()) &&
+      if (supportsReaderTopDrawer(mappedInput.hasTouchHardware(), Frontlight.present(),
+                                  currentActivity->isReaderActivity()) &&
           currentActivity->name != "FrontlightPanel" && currentActivity->allowFrontlightPanelGesture() &&
-          lightPanelGesture) {
-        openFrontlightPanel(*currentActivity, renderer, mappedInput);
+          lightPanelGesture && openFrontlightPanel(*currentActivity, renderer, mappedInput)) {
         return;
       }
       // Note: do not hold a lock here, the loop() method must be responsible for acquire one if needed
@@ -615,6 +659,10 @@ void ActivityManager::loop() {
     mappedInput.setPowerAsConfirmInReaderMode(false);
   }
 
+  processPendingActivities();
+}
+
+void ActivityManager::processPendingActivities() {
   // A deferred full-stack replace waits until its requester has popped and every
   // result handler has settled, then runs as an ordinary Replace.
   while (pendingAction != PendingAction::None || (afterReturnActivity && afterReturnOwnerExited)) {
@@ -656,9 +704,9 @@ void ActivityManager::loop() {
         mappedInput.setMenuMode(currentActivity->usesMenuButtonOrientation());
         restoredActivityNeedsRender = true;
 
-        // A file-transfer child may have released UI fonts. Restore them for
-        // any parent (including Settings) before its first measurement/redraw.
-        filenameFontSystem.ensureLoaded(renderer);
+        // Refresh any active face after a child altered its files. A released
+        // face reloads only when the parent next needs a missing glyph.
+        filenameFontSystem.refreshIfLoaded(renderer);
 
         if (closedFrontlightPanel) currentActivity->onFrontlightPanelClosed();
 
@@ -725,6 +773,7 @@ void ActivityManager::loop() {
         }
       } else if (pendingAction == PendingAction::Push) {
         // Move current activity to stack
+        if (currentActivity) cancelReaderPinch(*currentActivity);
         stackActivities.push_back(std::move(currentActivity));
       }
       pendingAction = PendingAction::None;
@@ -760,8 +809,8 @@ void ActivityManager::loop() {
             PendingOverlayResume consumed;
             APP_STATE.consumePendingOverlayResume(consumed);
           } else if (resume.overlay == PendingOverlayType::FrontlightDrawer &&
-                     supportsFrontlightDrawer(mappedInput.hasTouchHardware(), Frontlight.present(),
-                                              hasStickyReaderDetailsPanel())) {
+                     supportsReaderTopDrawer(mappedInput.hasTouchHardware(), Frontlight.present(),
+                                             currentActivity->isReaderActivity())) {
             FrontlightDrawerState restoredState;
             restoredState.selectedAction = static_cast<int8_t>(resume.selectedIndex);
             if (openFrontlightPanel(*currentActivity, renderer, mappedInput, &restoredState)) {
@@ -780,7 +829,7 @@ void ActivityManager::loop() {
     }
   }
 
-  if (APP_STATE.hasPendingAlert.load(std::memory_order_acquire) && pendingAction == PendingAction::None) {
+  if (APP_STATE.hasPendingAlert.load(std::memory_order_acquire)) {
     APP_STATE.hasPendingAlert.store(false, std::memory_order_relaxed);
     pushActivity(std::make_unique<AlertActivity>(renderer, mappedInput));
   }
@@ -803,13 +852,7 @@ void ActivityManager::loop() {
     RenderLock lock;
     mappedInput.setMenuMode(currentActivity->usesMenuButtonOrientation());
   }
-  if (requestedUpdate.exchange(false)) {
-    // Using direct notification to signal the render task to update
-    // Increment counter so multiple rapid calls won't be lost
-    if (renderTaskHandle) {
-      xTaskNotify(renderTaskHandle, 1, eIncrement);
-    }
-  }
+  if (requestedUpdate.exchange(false)) notifyRenderTask(FullRender);
 }
 
 bool ActivityManager::restoreBackdropBehindCurrentOverlay() {
@@ -905,10 +948,12 @@ bool ActivityManager::handleQuickLockUnlock(const QuickLockTrigger trigger) {
 }
 
 void ActivityManager::notifyInputLockChanged(const bool locked) {
-  if (currentActivity) currentActivity->onInputLockChanged(locked);
-  for (const auto& activity : stackActivities) {
-    activity->onInputLockChanged(locked);
-  }
+  const auto notify = [locked](Activity& activity) {
+    if (locked) cancelReaderPinch(activity);
+    activity.onInputLockChanged(locked);
+  };
+  if (currentActivity) notify(*currentActivity);
+  for (const auto& activity : stackActivities) notify(*activity);
 }
 
 void ActivityManager::notifyUserInput() {
@@ -1071,13 +1116,23 @@ void ActivityManager::goToLibrary() {
   replaceActivity(std::move(library));
 }
 
-void ActivityManager::goToPlugins() {
+bool ActivityManager::goToPlugins(const bool networkBootReady) {
+#ifndef SIMULATOR
+  if (!networkBootReady) {
+    // Hub installation and catalog parsing need the same clean heap as OPDS.
+    silentRestartToNetwork(NetworkBootTarget::PLUGINS);
+    return true;
+  }
+#else
+  (void)networkBootReady;
+#endif
   auto plugins = makeUniqueNoThrow<PluginCatalogActivity>(renderer, mappedInput, true);
   if (!plugins) {
-    LOG_ERR("ACT", "Cannot allocate Plugins activity");
-    return;
+    LOG_ERR("ACT", "Cannot allocate Plugins activity (free=%u maxAlloc=%u)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    return false;
   }
   replaceActivity(std::move(plugins));
+  return true;
 }
 
 void ActivityManager::goToBrowser() {
@@ -1121,12 +1176,18 @@ bool ActivityManager::goToOpdsServer(const uint32_t serverIndex, const bool netw
 }
 
 void ActivityManager::goToReader(std::string path, const bool suppressBackRelease, const bool allowFastInitialRefresh,
-                                 const bool cleanImageBaseOnEntry, const bool keepWakeFrame) {
+                                 const bool cleanImageBaseOnEntry, const ReaderOpeningNotice notice,
+                                 const bool fromBookSelection) {
   // OPDS credentials are unrelated to local reading and may contain several
   // heap-backed strings. Home reloads them lazily when it becomes active.
   OPDS_STORE.release();
   replaceActivity(std::make_unique<ReaderActivity>(renderer, mappedInput, std::move(path), suppressBackRelease,
-                                                   allowFastInitialRefresh, cleanImageBaseOnEntry, keepWakeFrame));
+                                                   allowFastInitialRefresh, cleanImageBaseOnEntry, notice,
+                                                   fromBookSelection));
+}
+
+void ActivityManager::goToSelectedBook(std::string path) {
+  goToReader(std::move(path), false, false, false, ReaderOpeningNotice::Delayed, true);
 }
 
 void ActivityManager::goToReaderAndRunMenuAction(std::string path, const uint8_t action) {
@@ -1134,40 +1195,103 @@ void ActivityManager::goToReaderAndRunMenuAction(std::string path, const uint8_t
   goToReader(std::move(path));
 }
 
-void ActivityManager::goToSleep(bool fromTimeout) {
-  const bool canSnapshotOverlay = currentActivity && currentActivity->canSnapshotForSleepOverlay();
-  const GfxRenderer::Orientation sleepPopupOrientation = renderer.getOrientation();
-  std::string currentBookPath = getCurrentBookPath();
-  auto sleepActivity = makeUniqueNoThrow<SleepActivity>(renderer, mappedInput, canSnapshotOverlay,
-                                                        std::move(currentBookPath), fromTimeout, sleepPopupOrientation);
-  const bool renderBeforeExit = currentActivity && sleepActivity && sleepActivity->rendersBeforeExit();
+bool ActivityManager::goToSleep(SleepRequest request, ChargingBookPreparation* requestedPreparation,
+                                SleepSyncBook* syncBook, void (*beforePreparation)(const SleepSyncBook&)) {
+  // A C3 network boot uses a smaller render task stack for the lifetime of the boot.
+  auto* preparation = hasReaderRenderStack ? requestedPreparation : nullptr;
+  // Picco needs a newly drawn frame as the backdrop for its charging status strip.
+#if FREEINK_DEVICE_PICCO
+  constexpr bool preserveSleepFrame = false;
+#else
+  const bool preserveSleepFrame = request.isCableBoot();
+#endif
+  // Hold the visible page steady from the first sleep indication through reader saves.
+  std::optional<RenderLock> lock(std::in_place);
+  const bool readerPage = canSnapshotForSleepOverlay();
+  const bool allowTimeoutQuickResume = request.allowsTimeoutQuickResume();
+  const bool quickResume = SETTINGS.usesQuickResumeSleep(allowTimeoutQuickResume);
+  auto sleepActivity =
+      makeUniqueNoThrow<SleepActivity>(renderer, mappedInput, readerPage, getCurrentBookPath(), allowTimeoutQuickResume,
+                                       renderer.getOrientation(), preserveSleepFrame);
+  // Image viewers can repaint on exit. Only these activities retain an early final frame.
+  const bool fromReaderOrHome = readerPage || isHomeActivity();
+  const bool earlyMoon = !preserveSleepFrame && !preparation && sleepActivity && quickResume && fromReaderOrHome;
   if (!sleepActivity) {
     LOG_ERR("ACT", "Could not allocate sleep activity; saving outgoing activities before sleep");
-  }
-  if (renderBeforeExit || !sleepActivity) {
-    // Keep the outgoing render task from repainting over the sleep screen while
-    // onExit() flushes progress, stats and bookmarks to the card.
-    RenderLock lock;
-    TouchRegistry::getInstance().clear();
-    if (sleepActivity) sleepActivity->onEnter();
-    exitActivity(lock);
-    while (!stackActivities.empty()) {
-      stackActivities.back()->onExit();
-      stackActivities.pop_back();
+    if (!preserveSleepFrame) GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
+  } else if (!preserveSleepFrame) {
+    if (earlyMoon) {
+      sleepActivity->onEnter();
+    } else {
+      sleepActivity->showSleepPopup();
     }
-    pendingActivity.reset();
-    pendingAction = PendingAction::None;
-    currentActivity = std::move(sleepActivity);
-    return;
   }
-  replaceActivity(std::move(sleepActivity));
-  loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
+
+  bool pluginJoinAttempted = false;
+  const bool deliverAfterScreen =
+      prepareSleepPlugins(quickResume, fromReaderOrHome && !preparation, pluginJoinAttempted);
+  // Artwork can change during delivery. Check the cover cache only after plugins have run.
+  const bool renderBeforeExit =
+      !preserveSleepFrame && !preparation && sleepActivity && fromReaderOrHome && sleepActivity->rendersBeforeExit();
+  if (renderBeforeExit) sleepActivity->onEnter();
+
+  // Only the EPUB activity actually showing at sleep may supply a sync target.
+  // In particular, an EPUB underneath a menu or a network activity does not
+  // make that foreground activity eligible.
+  if (syncBook) {
+    *syncBook = {};
+    if (currentActivity && currentActivity->isEpubReaderActivity()) {
+      static_cast<EpubReaderActivity&>(*currentActivity).captureSyncBookOnExit(*syncBook);
+    }
+  }
+  TouchRegistry::getInstance().clear();
+  exitActivity(*lock);
+  while (!stackActivities.empty()) {
+    stackActivities.back()->onExit();
+    stackActivities.pop_back();
+  }
+  pendingHomeReaderTarget = nullptr;
+  afterReturnActivity.reset();
+  afterReturnOwner = nullptr;
+  afterReturnOwnerExited = false;
+  pendingActivity.reset();
+  pendingAction = PendingAction::None;
+  auto* sleepScreen = sleepActivity.get();
+  currentActivity = std::move(sleepActivity);
+  const auto canPrepare = [&] {
+    return sleepScreen && preparation && !preparation->pollWake() && preparation->pluggedIn();
+  };
+  if (canPrepare() && syncBook && beforePreparation && !syncBook->path.empty()) {
+    syncBook->pluginJoinAttempted = pluginJoinAttempted;
+    lock.reset();
+    beforePreparation(*syncBook);
+    syncBook->path.clear();  // Already attempted for this sleep.
+    lock.emplace();
+  }
+  if (canPrepare()) {
+    sleepScreen->setChargingPreparation(preparation);
+    entryRenderRequested = enteringActivity;
+    lock.reset();
+    requestUpdate(true);
+    preparation->wait();
+    lock.emplace();
+    sleepScreen->setChargingPreparation(nullptr);
+    sleepScreen->finishChargingScreen(preparation->showedIndicator());
+  }
+  if (sleepScreen && !preserveSleepFrame && !earlyMoon && !renderBeforeExit &&
+      (!(requestedPreparation && requestedPreparation->pollWake()) ||
+       (preparation && preparation->showedIndicator()))) {
+    sleepScreen->onEnter();
+  }
+  if (deliverAfterScreen) pluginJoinAttempted = pluginevents::deliverSleepEvents();
+  if (syncBook) syncBook->pluginJoinAttempted = pluginJoinAttempted;
+  return sleepScreen && sleepScreen->hasMonochromeFrame();
 }
 
 void ActivityManager::goToBoot() { replaceActivity(std::make_unique<BootActivity>(renderer, mappedInput)); }
 
-void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::Style style) {
-  replaceActivity(std::make_unique<FullScreenMessageActivity>(renderer, mappedInput, std::move(message), style));
+void ActivityManager::goToFullScreenMessage(StrId title, StrId message) {
+  replaceActivity(std::make_unique<FullScreenMessageActivity>(renderer, mappedInput, title, message));
 }
 
 void ActivityManager::goHome(HomeMenuItem initialMenuItem, const HalDisplay::RefreshMode initialRefreshMode) {
@@ -1238,6 +1362,19 @@ bool ActivityManager::requiresExclusiveStorageLoop() const {
 bool ActivityManager::blocksGlobalInput() const { return currentActivity && currentActivity->blocksGlobalInput(); }
 
 bool ActivityManager::isHomeActivity() const { return currentActivity && currentActivity->name == "Home"; }
+
+bool ActivityManager::canSyncOpenEpubOverUsb() const {
+  return pendingAction == PendingAction::None && currentActivity && currentActivity->isEpubReaderActivity();
+}
+
+bool ActivityManager::closeOpenEpubForUsbSync(std::string& path) {
+  if (!canSyncOpenEpubOverUsb()) return false;
+  auto& reader = static_cast<EpubReaderActivity&>(*currentActivity);
+  path = reader.getCurrentBookPath();
+  if (path.empty() || !reader.checkpointForUsbSync()) return false;
+  goHome();
+  return true;
+}
 
 bool ActivityManager::isReaderActivity() const {
   if (currentActivity && currentActivity->isReaderActivity()) {
@@ -1427,11 +1564,15 @@ ScreenshotInfo ActivityManager::getScreenshotInfo() const {
   return {};
 }
 
+void ActivityManager::notifyRenderTask(const RenderWork work) {
+  if (!renderTaskHandle) return;
+  queuedRenderWork.fetch_or(work);
+  xTaskNotify(renderTaskHandle, 1, eIncrement);
+}
+
 void ActivityManager::requestUpdate(bool immediate) {
   if (immediate) {
-    if (renderTaskHandle) {
-      xTaskNotify(renderTaskHandle, 1, eIncrement);
-    }
+    notifyRenderTask(FullRender);
   } else {
     // Deferring the update until current loop is finished
     // This is to avoid multiple updates being requested in the same loop
@@ -1446,7 +1587,7 @@ RequestUpdateResult ActivityManager::requestUpdateAndWait() {
   // Atomic section to perform checks
   taskENTER_CRITICAL(&renderStateMux);
   auto currTaskHandler = xTaskGetCurrentTaskHandle();
-  auto mutexHolder = xSemaphoreGetMutexHolder(renderingMutex);
+  const auto* mutexHolder = xSemaphoreGetMutexHolder(renderingMutex);
   bool isRenderTask = (currTaskHandler == renderTaskHandle);
   bool alreadyWaiting = (waitingTaskHandle != nullptr);
   bool holdingRenderLock = (mutexHolder == currTaskHandler);
@@ -1476,7 +1617,7 @@ RequestUpdateResult ActivityManager::requestUpdateAndWait() {
     // onEnter explicitly promises that its state is ready for this one render.
     entryRenderRequested = enteringActivity;
   }
-  xTaskNotify(renderTaskHandle, 1, eIncrement);
+  notifyRenderTask(FullRender);
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   return RequestUpdateResult::Rendered;
 }
@@ -1500,6 +1641,8 @@ void RenderLock::unlock() {
     // and Quick Lock updates that bypass the activity render task.
     display.powerOffBetweenFrames();
 #endif
+    // FreeRTOS xSemaphoreGive uses a C-style cast inside its macro.
+    // cppcheck-suppress cstyleCast
     xSemaphoreGive(activityManager.renderingMutex);
     isLocked = false;
   }
@@ -1518,8 +1661,21 @@ bool RenderLock::heldByCurrentTask() {
   return xSemaphoreGetMutexHolder(activityManager.renderingMutex) == xTaskGetCurrentTaskHandle();
 }
 
-void ActivityManager::preparePluginSleep() {
-  RenderLock lock;
+bool ActivityManager::prepareSleepPlugins(bool quickResume, bool fromReaderOrHome, bool& attemptedJoin) {
+  if (!SETTINGS.pluginsEnabled) return false;
   for (auto& activity : stackActivities) activity->prepareForSleep();
   if (currentActivity) currentActivity->prepareForSleep();
+  const std::string book = getCurrentBookPath();
+  pluginevents::queueSleep(book.c_str(), getScreenshotInfo().progressPercent);
+  if (powerManager.getBatteryPercentage() < 20) return false;
+
+  // Built-in screens don't need downloaded artwork. Book pages and Home have
+  // no active network session that reader exit would disconnect.
+  const auto mode = SETTINGS.sleepScreen;
+  const bool builtInScreen = quickResume || mode == CrossPointSettings::READING_STATS_SLEEP ||
+                             mode == CrossPointSettings::DARK || mode == CrossPointSettings::LIGHT ||
+                             mode == CrossPointSettings::BLANK;
+  if (builtInScreen && fromReaderOrHome) return true;
+  attemptedJoin = pluginevents::deliverSleepEvents();
+  return false;
 }

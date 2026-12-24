@@ -4,6 +4,7 @@
 #include <BookKey.h>
 #include <ContentProtection.h>
 #include <Epub.h>
+#include <FilePublication.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <LibraryBuilder.h>
@@ -293,8 +294,42 @@ struct PluginCatalogSmokeTest {
                       bookkey::read(moved, unwrapped, &expiry) == bits / 8 && expiry == 0 &&
                       freeink::content::openProtectedBook(moved, error),
                   "Moved EPUB lost its key");
+          require(Storage.exists((path + ".key.old").c_str()), "Move discarded a legacy key backup");
+          require(Storage.remove((path + ".key.old").c_str()), "Could not clean legacy key fixture");
           require(bookkey::moveFile(moved, path), "Could not restore protected fixture");
+
+          const std::string ordinary = "/Books/sd-write-old-name.epub";
+          const std::string unrelatedBackup = ordinary + ".key.old";
+          const uint8_t dummy[] = {'b', 'o', 'o', 'k'};
+          HalFile ordinaryFile;
+          require(Storage.openFileForWrite("PLUGINTEST", ordinary, ordinaryFile) &&
+                      ordinaryFile.write(dummy, sizeof(dummy)) == sizeof(dummy) && ordinaryFile.close(),
+                  "Could not create unrelated sidecar fixture");
+          require(Storage.openFileForWrite("PLUGINTEST", unrelatedBackup, ordinaryFile) &&
+                      ordinaryFile.write(dummy, sizeof(dummy)) == sizeof(dummy) && ordinaryFile.close(),
+                  "Could not create unrelated backup fixture");
+          require(!bookkey::hasSidecar(ordinary) && bookkey::moveFile(ordinary, ordinary + ".moved") &&
+                      Storage.exists(unrelatedBackup.c_str()),
+                  "Unrelated .old file was used as a book key");
+          require(Storage.remove((ordinary + ".moved").c_str()) && Storage.remove(unrelatedBackup.c_str()),
+                  "Could not clean unrelated sidecar fixture");
           require(bookkey::write(path, key, bits / 8, 1), "Expiring key write failed");
+          const std::string interruptedMove = path.substr(0, path.size() - 5) + "-recovered.epub";
+          const std::string keyPath = path + ".key";
+          require(FilePublication::prepare() && Storage.rename(keyPath.c_str(), FilePublication::BACKUP),
+                  "Could not stage interrupted key publication");
+          HalFile journal;
+          const bool opened = Storage.openFileForWrite("PLUGINTEST", FilePublication::JOURNAL, journal);
+          const bool written =
+              opened &&
+              journal.write(reinterpret_cast<const uint8_t*>(keyPath.data()), keyPath.size()) == keyPath.size() &&
+              journal.sync();
+          const bool closed = journal.close();
+          require(written && closed, "Could not write interrupted key publication journal");
+          require(bookkey::moveFile(path, interruptedMove) && !Storage.exists(path.c_str()) &&
+                      bookkey::read(interruptedMove, unwrapped, &expiry) == bits / 8 && expiry == 1,
+                  "Book move stranded a key awaiting recovery");
+          require(bookkey::moveFile(interruptedMove, path), "Could not restore recovered-key fixture");
           Epub expired(path, "/.crosspoint");
           require(!expired.load() && expired.getLastLoadFailure() == Epub::OpenFailure::LoanExpired,
                   "Expired book allowed");
@@ -455,6 +490,50 @@ struct PluginCatalogSmokeTest {
       case 1: {
         {
           RenderLock lock;
+          activity.rebuildRowItems();
+          const auto checkPickerRow = [&](const char* label, const char* version, const bool webOnly = false) {
+            for (const auto& row : activity.rowItems) {
+              if (!row.label || strcmp(row.label, label) != 0) continue;
+              require(row.value && strcmp(row.value, version) == 0, "wrong installed plugin version or chevron");
+              if (webOnly) {
+                require(row.subtitle && strcmp(row.subtitle, tr(STR_PLUGIN_WEB_ONLY)) == 0, "Web-only hint lost");
+              }
+              return;
+            }
+            require(false, "versioned plugin row missing");
+          };
+          checkPickerRow("Library catalog", "v1.2.3 >");
+          checkPickerRow("Sign-in catalog", "v4.5.6 >");
+          checkPickerRow("Event fixture", "v2.3.4");
+          checkPickerRow("Browser tools", "v3.4.5", true);
+          checkPickerRow("XML directory", ">");
+          auto previousItems = std::move(activity.items);
+          const auto previousItemCount = activity.itemCount;
+          auto previousVersionPath = std::exchange(activity.manifest.versionPath, "version");
+          activity.items = std::make_unique<PluginCatalogActivity::Item[]>(4);
+          activity.itemCount = 4;
+          activity.items[0].id = "events";  // device.json only, with a V prefix
+          activity.items[0].version = "2.3.4";
+          activity.items[1].id = "auth";  // malformed manifest.json falls back to device.json
+          activity.items[1].version = "4.5.7";
+          activity.items[2].id = "json";  // manifest.json wins over newer device.json
+          activity.items[2].version = "2.0.0";
+          activity.items[3].id = "not-installed";
+          activity.items[3].version = "3.2.1";
+          activity.computeInstallStatus();
+          require(activity.items[0].status == tr(STR_INSTALLED), "device-only plugin not marked installed");
+          require(activity.items[1].status == tr(STR_UPDATE), "device-version update not offered");
+          require(activity.items[2].status == tr(STR_UPDATE), "Hub ignored manifest version priority");
+          require(activity.items[3].status == "v3.2.1", "missing plugin lost available version");
+          activity.items = std::move(previousItems);
+          activity.itemCount = previousItemCount;
+          activity.manifest.versionPath = std::move(previousVersionPath);
+          LOG_INF("PLUGINTEST", "Installed version picker and Hub badge assertions passed");
+        }
+        capture(activity, "plugin-versions");
+        if (std::getenv("CROSSINK_PLUGIN_VERSIONS_ONLY")) std::_Exit(0);
+        {
+          RenderLock lock;
           pluginevents::refreshSubscriptions();
           require(pluginevents::subscriptionMask("events") == 31, "event subscription mask");
           const pluginevents::Var vars[] = {{"book", "/Books/Fixture.txt"}, {"percent", "25"}};
@@ -487,12 +566,18 @@ struct PluginCatalogSmokeTest {
           require(Storage.readFileToString("TEST", outbox, 8192, after) && after.size() > 512,
                   "long-path session dropped");
           for (int i = 0; i < 5; ++i) pluginevents::emit(pluginevents::Event::ReaderOpen, vars, 2);
-          pluginevents::emit(pluginevents::Event::ReaderExit, vars, 2);
-          pluginevents::prepareSleep("/Books/Fixture.txt", 25, true);
+          for (int i = 0; i < 6; ++i) pluginevents::emit(pluginevents::Event::ReaderExit, vars, 2);
+          pluginevents::queueSleep("/Books/Fixture.txt", 25);
+          require(
+              Storage.readFileToString("TEST", outbox, 8192, after) && after.find("sleep.enter") != std::string::npos,
+              "sleep event missing before deferred delivery");
+          pluginevents::deliverSleepEvents();
           require(Storage.readFileToString("TEST", outbox, 8192, after) &&
-                      after.find("sleep.enter") == std::string::npos &&
-                      after.find("reader.open") != std::string::npos && after.find("reader.exit") == std::string::npos,
-                  "sleep event was blocked by backlog");
+                      after.find("sleep.enter") == std::string::npos && after.find("reader.open") != std::string::npos,
+                  "sleep delivery removed ordinary events or was blocked by backlog");
+          size_t exitCount = 0;
+          for (size_t pos = 0; (pos = after.find("reader.exit", pos)) != std::string::npos; ++pos) ++exitCount;
+          require(exitCount == 2, "sleep delivery did not retain exactly two of six opt-in events");
           pluginevents::drain(nullptr, 8);
         }
 
@@ -628,7 +713,7 @@ struct PluginCatalogSmokeTest {
 #else
         {
           RenderLock lock;
-          activity.downloadItem(0);
+          activity.activateItem(0);
         }
 #endif
         ++phase;

@@ -12,11 +12,13 @@
 #include <utility>
 #include <vector>
 
+inline constexpr int O_RDONLY = 0;
 inline constexpr int O_RDWR = 1;
 inline constexpr int O_CREAT = 2;
 
 struct HostFileData {
   size_t writeLimit = SIZE_MAX;
+  uint32_t modified = 0;
   bool failSync = false;
   bool failClose = false;
   std::vector<uint8_t> bytes;
@@ -24,6 +26,10 @@ struct HostFileData {
 
 class HalFile : public Print {
  public:
+  struct DirectoryPosition {
+    size_t offset = 0;
+  };
+
   HalFile() = default;
   explicit HalFile(std::shared_ptr<HostFileData> data) : data_(std::move(data)) {}
 
@@ -53,6 +59,8 @@ class HalFile : public Print {
     cursor_ = offset;
     return true;
   }
+  DirectoryPosition directoryPosition() const { return {cursor_}; }
+  bool seekDirectoryPosition(const DirectoryPosition& position) { return seekSet(position.offset); }
   bool close() {
     const bool ok = !data_ || !data_->failClose;
     data_.reset();
@@ -60,6 +68,8 @@ class HalFile : public Print {
     return ok;
   }
   size_t fileSize() const { return data_ ? data_->bytes.size() : 0; }
+  uint64_t fileSize64() const { return fileSize(); }
+  uint32_t modificationTime() const { return data_ ? data_->modified : 0; }
   explicit operator bool() const { return static_cast<bool>(data_); }
 
  private:
@@ -111,7 +121,7 @@ class HalStorage {
     return true;
   }
 
-  HalFile open(const char* path, int flags) {
+  HalFile open(const char* path, int flags = O_RDONLY) {
     auto found = files_.find(path);
     if (found == files_.end() && (flags & O_CREAT)) files_[path] = std::make_shared<HostFileData>();
     found = files_.find(path);

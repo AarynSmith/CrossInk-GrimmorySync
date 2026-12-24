@@ -30,6 +30,7 @@ class GrimmoryCredentialStore : public PersistableStore<GrimmoryCredentialStore>
   std::string serverUrl;
   bool syncStatsEnabled = true;
   bool syncShelvesEnabled = true;
+  bool syncOnSleep = false;
   int64_t targetShelfId = -1;   // -1 means "all shelves"
   std::string targetShelfName;  // cached display name, empty when targetShelfId == -1
   GrimmorySyncBehavior syncBehavior = GrimmorySyncBehavior::SMART;
@@ -60,6 +61,10 @@ class GrimmoryCredentialStore : public PersistableStore<GrimmoryCredentialStore>
   bool getSyncStatsEnabled() const { return syncStatsEnabled; }
   void setSyncShelvesEnabled(bool enabled);
   bool getSyncShelvesEnabled() const { return syncShelvesEnabled; }
+
+  // "Sync on Sleep" headless pass after the sleep screen is drawn.
+  void setSyncOnSleep(bool enabled);
+  bool getSyncOnSleep() const { return syncOnSleep; }
 
   // Restricts which books get matched/synced to one Grimmory shelf.
   // shelfId < 0 (the default) means "all shelves".

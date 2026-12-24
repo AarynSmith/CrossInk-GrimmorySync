@@ -8,10 +8,13 @@ namespace AssetCatalog {
 constexpr size_t MAX_CATALOG_BYTES = 8192;
 constexpr size_t MAX_CATALOG_PATH = 192;
 constexpr size_t MAX_ENTRIES = 48;
-constexpr size_t MAX_HYPHENATION_ENTRIES = 9;
+constexpr size_t MAX_LEGACY_HYPHENATION_ENTRIES = 9;
+constexpr size_t MAX_HYPHENATION_ENTRIES = 10;
+constexpr size_t MAX_SUPPLEMENTAL_HYPHENATION_ENTRIES = 18;
 constexpr uint32_t MAX_ASSET_BYTES = 262144;
 enum class Kind : uint8_t { Hyphenation, Translation };
 enum class Channel : uint8_t { Stable, Rc };
+enum class HyphenationCatalog : uint8_t { Legacy = 1, Extended = 2, Supplemental = 3, Finnish };
 struct Entry {
   char code[32] = {};
   char name[96] = {};
@@ -19,12 +22,19 @@ struct Entry {
   char previous[65] = {};
   uint32_t bytes = 0;
 };
-struct Catalog {
+// Shared catalog contract retained after selecting one asset.
+struct Metadata {
   Kind kind = Kind::Hyphenation;
   Channel channel = Channel::Stable;
   char revision[41] = {};
   char source[65] = {};
   char keyset[65] = {};
+};
+struct Selection : Metadata {
+  Entry entry;
+};
+static_assert(sizeof(Selection) <= 512, "Selected asset exceeds C3 metadata budget");
+struct Catalog : Metadata {
   Entry entries[MAX_ENTRIES] = {};
   size_t count = 0;
 };
@@ -35,9 +45,14 @@ struct Options {
   const char* expectedKeyset = nullptr;
   bool (*supportedTranslation)(const char* code, void* context) = nullptr;
   void* context = nullptr;
+  HyphenationCatalog hyphenationCatalog = HyphenationCatalog::Legacy;
+  bool (*supportedSupplementalHyphenation)(const char* code) = nullptr;
 };
 
-// Translation discovery is scoped to the firmware contract; hyphenation stays shared.
+// Translation discovery is scoped to the firmware; hyphenation is scoped to its catalog version.
+// A public S3 catalog can return 403 for a missing object without ListBucket.
+// Only absence responses allow fallback to a catalog that carries the selected code.
+bool canFallbackHyphenationCatalog(const Options& options, int httpStatus, const char* code);
 bool catalogPath(const Options& options, char* output, size_t capacity);
 
 // Caller owns catalog and options' pointed-to data for the parser lifetime.
@@ -125,7 +140,7 @@ class Parser {
 static_assert(sizeof(Catalog) + sizeof(Parser) < 16384, "Catalog plus parser exceeds C3 memory budget");
 
 // Use only with successfully parsed catalogs. Returns false on short output.
-bool immutableAssetPath(const Catalog& catalog, const Entry& entry, char* output, size_t capacity);
+bool immutableAssetPath(const Metadata& catalog, const Entry& entry, char* output, size_t capacity);
 enum class SourceStatus : uint8_t { Current, Previous, Different };
 SourceStatus classifySource(const Entry& entry, const char* actualSha256);
 }  // namespace AssetCatalog

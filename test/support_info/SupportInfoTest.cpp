@@ -108,6 +108,26 @@ TEST(SupportInfo, SimulatorDoesNotInventHardwareNumbers) {
   EXPECT_FALSE(about.containsKey("internalFreeBytes"));
   EXPECT_FALSE(about.containsKey("psramTotalBytes"));
   EXPECT_FALSE(about.containsKey("flashBytes"));
+  EXPECT_FALSE(about.containsKey("displayPanel"));
+}
+TEST(SupportInfo, IdentifiedPanelIsSeparateFromController) {
+  Snapshot s;
+  s.hardware.displayController = "SSD2677";
+  s.hardware.displayPanel = "SE0400NQW47";
+  auto d = parse(render(s));
+  EXPECT_STREQ(d["about"]["displayController"], "SSD2677");
+  EXPECT_STREQ(d["about"]["displayPanel"], "SE0400NQW47");
+  EXPECT_FALSE(d["about"].containsKey("displayControllerVariant"));
+}
+TEST(SupportInfo, ControllerVariantUsesTwoHexDigits) {
+  Snapshot s;
+  s.hardware.displayController = "UC8279";
+  s.hardware.displayControllerVariant = 0x02;
+  auto d = parse(render(s));
+  EXPECT_STREQ(d["about"]["displayController"], "UC8279");
+  EXPECT_STREQ(d["about"]["displayControllerVariant"], "0x02");
+  s.hardware.displayControllerVariant = 0x68;
+  EXPECT_STREQ(parse(render(s))["about"]["displayControllerVariant"].as<const char*>(), "0x68");
 }
 TEST(SupportInfo, RuntimePoolsAndAbsentPsramRemainDistinct) {
   Snapshot s;

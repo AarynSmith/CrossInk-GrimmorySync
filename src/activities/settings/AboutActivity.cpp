@@ -1,6 +1,7 @@
 #include "AboutActivity.h"
 
 #include <AppVersion.h>
+#include <DecimalByteSize.h>
 #include <I18n.h>
 #include <Memory.h>
 
@@ -18,8 +19,12 @@ namespace fui = freeink::ui;
 namespace {
 enum Row {
   Device,
+#if FREEINK_DEVICE_EEGO_A4
+  Uid,
+#endif
   Firmware,
   Build,
+  FreeInkSdk,
   Chip,
   Cpu,
   Flash,
@@ -43,8 +48,12 @@ enum Row {
   RowCount
 };
 constexpr StrId labels[] = {StrId::STR_ABOUT_DEVICE,
+#if FREEINK_DEVICE_EEGO_A4
+                            StrId::STR_ABOUT_UID,
+#endif
                             StrId::STR_ABOUT_FIRMWARE,
                             StrId::STR_ABOUT_BUILD,
+                            StrId::STR_ABOUT_FREEINK_SDK,
                             StrId::STR_ABOUT_CHIP,
                             StrId::STR_ABOUT_CPU,
                             StrId::STR_ABOUT_FLASH,
@@ -89,6 +98,9 @@ AboutActivity::AboutActivity(GfxRenderer& renderer, MappedInputManager& mappedIn
 void AboutActivity::onEnter() {
   Activity::onEnter();
   snapshot = HalDeviceInfo::capture();
+#if FREEINK_DEVICE_EEGO_A4
+  HalDeviceInfo::readEegoUid(uid);
+#endif
   LOG_DBG("ABOUT", "Activity allocation: %u bytes; snapshot: %u bytes", static_cast<unsigned>(sizeof(*this)),
           static_cast<unsigned>(sizeof(snapshot)));
   applySharedUiTheme(app, uiTarget);
@@ -197,6 +209,9 @@ void AboutActivity::confirmExport(bool includeBook) {
 }
 
 void AboutActivity::provideRow(void* user, uint16_t index, fui::ListItem& item) {
+  // The value buffer is scratch space passed to snprintf below, so this
+  // callback needs the mutable activity even though it otherwise reads state.
+  // cppcheck-suppress constVariableReference
   auto& self = *static_cast<AboutActivity*>(user);
   const auto& s = self.snapshot;
   auto* buf = self.valueBuffer;
@@ -206,14 +221,19 @@ void AboutActivity::provideRow(void* user, uint16_t index, fui::ListItem& item) 
   if (index == Device && self.simulatorHeading) item.label = self.simulatorHeading;
 #endif
   item.subtitle = tr(STR_NOT_SUPPORTED);
-  auto kib = [&](uint32_t bytes) {
-    snprintf(buf, size, "%lu KiB", static_cast<unsigned long>(bytes / 1024));
+  auto capacity = [&](uint64_t bytes) {
+    device_info::formatDecimalByteSize(buf, size, bytes);
     item.subtitle = buf;
   };
   switch (index) {
     case Device:
       item.subtitle = s.device;
       break;
+#if FREEINK_DEVICE_EEGO_A4
+    case Uid:
+      item.subtitle = self.uid[0] ? self.uid : tr(STR_UNAVAILABLE);
+      break;
+#endif
     case Firmware:
       item.subtitle = AppVersion::version();
       break;
@@ -222,6 +242,10 @@ void AboutActivity::provideRow(void* user, uint16_t index, fui::ListItem& item) 
                AppVersion::gitDirtyFlag()[0] == '1'   ? tr(STR_ABOUT_MODIFIED)
                : AppVersion::gitDirtyFlag()[0] == '0' ? tr(STR_ABOUT_CLEAN)
                                                       : tr(STR_UNAVAILABLE));
+      item.subtitle = buf;
+      break;
+    case FreeInkSdk:
+      snprintf(buf, size, "%.7s", AppVersion::sdkSha());
       item.subtitle = buf;
       break;
     case Chip:
@@ -237,10 +261,20 @@ void AboutActivity::provideRow(void* user, uint16_t index, fui::ListItem& item) 
       }
       break;
     case Flash:
-      if (!s.simulated) kib(s.flashBytes);
+      if (!s.simulated) capacity(s.flashBytes);
       break;
     case Display:
-      if (s.displayController) item.subtitle = s.displayController;
+      if (s.displayController && s.displayControllerVariant) {
+        char variant[5];
+        s.formatDisplayVariant(variant);
+        snprintf(buf, size, "%s (%s)", s.displayController, variant);
+        item.subtitle = buf;
+      } else if (s.displayController && s.displayPanel) {
+        snprintf(buf, size, "%s / %s", s.displayController, s.displayPanel);
+        item.subtitle = buf;
+      } else if (s.displayController || s.displayPanel) {
+        item.subtitle = s.displayController ? s.displayController : s.displayPanel;
+      }
       break;
     case Resolution:
       snprintf(buf, size, "%u x %u", s.width, s.height);
@@ -270,32 +304,30 @@ void AboutActivity::provideRow(void* user, uint16_t index, fui::ListItem& item) 
         item.subtitle = tr(STR_ABOUT_SIMULATED);
       else if (!s.sdReady || !s.sdBytes)
         item.subtitle = tr(STR_UNAVAILABLE);
-      else {
-        snprintf(buf, size, "%llu MiB", static_cast<unsigned long long>(s.sdBytes / (1024 * 1024)));
-        item.subtitle = buf;
-      }
+      else
+        capacity(s.sdBytes);
       break;
     case Psram:
       if (!s.simulated) {
         if (s.psramTotal)
-          kib(s.psramTotal);
+          capacity(s.psramTotal);
         else
           item.subtitle = presenceText(s.psram);
       }
       break;
     case InternalFree:
-      if (!s.simulated) kib(s.internalFree);
+      if (!s.simulated) capacity(s.internalFree);
       break;
     case InternalMinimum:
-      if (!s.simulated) kib(s.internalMinimum);
+      if (!s.simulated) capacity(s.internalMinimum);
       break;
     case InternalLargest:
-      if (!s.simulated) kib(s.internalLargest);
+      if (!s.simulated) capacity(s.internalLargest);
       break;
     case PsramFree:
       if (!s.simulated) {
         if (s.psramTotal)
-          kib(s.psramFree);
+          capacity(s.psramFree);
         else
           item.subtitle = presenceText(s.psram);
       }
@@ -303,7 +335,7 @@ void AboutActivity::provideRow(void* user, uint16_t index, fui::ListItem& item) 
     case PsramLargest:
       if (!s.simulated) {
         if (s.psramTotal)
-          kib(s.psramLargest);
+          capacity(s.psramLargest);
         else
           item.subtitle = presenceText(s.psram);
       }
