@@ -2278,8 +2278,9 @@ struct ScreenCalibrationSmokeTest {
     const auto originalTheme = SETTINGS.uiTheme;
     const auto originalTracking = SETTINGS.trackReadingStats;
     bool valid = legacyIconPixels();
+    // A narrow Dashboard also exercises a wrapped reader-type footer.
     const ScreenInsets cases[] = {ScreenInsets{}, ScreenInsets{{{32, 32, 32, 32}}}, ScreenInsets{{{32, 0, 32, 32}}},
-                                  ScreenInsets{{{0, 32, 0, 0}}}};
+                                  ScreenInsets{{{0, 32, 0, 0}}}, ScreenInsets{{{0, 100, 0, 100}}}};
     RecentBook book;
     book.path = "/books/calibration.epub";
     book.title = "A long book title that wraps onto two lines inside the calibrated screen";
@@ -2296,14 +2297,16 @@ struct ScreenCalibrationSmokeTest {
     GlobalReadingStats global{};
     global.totalReadingSeconds = 123456789;
     global.completedBooks = 12345;
+    global.timeOfDaySeconds[static_cast<size_t>(ReadingTimeBucket::Afternoon)] = 3600;
     MinimalTheme minimal;
     DashboardTheme dashboard;
     for (const auto theme : {CrossPointSettings::MINIMAL, CrossPointSettings::DASHBOARD}) {
       SETTINGS.uiTheme = theme;
       UITheme::getInstance().reload();
-      for (unsigned index = 0; index < 4; ++index) {
+      for (unsigned index = 0; index < (theme == CrossPointSettings::DASHBOARD ? 5U : 4U); ++index) {
         renderer.setViewableInsets(cases[index]);
         for (unsigned rotation = 0; rotation < 4; ++rotation) {
+          if (index == 4 && rotation != 0) continue;
           renderer.setOrientation(static_cast<GfxRenderer::Orientation>(rotation));
           const auto check = [&](const char* screen, const bool backgroundBlack, const bool hints) {
             const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, hints, false);
@@ -2358,6 +2361,8 @@ struct ScreenCalibrationSmokeTest {
               }
               if (coverMode == 1 && tracking && rotation == 0 && index == 2)
                 capture("calibrated-home-" + std::to_string(theme));
+              if (coverMode == 1 && tracking && rotation == 0 && index == 4)
+                capture("dashboard-reader-type-wrapped-home");
             }
             book.coverBmpPath = "/calibration-cover.bmp";
             for (const bool inverted : {false, true}) {
@@ -2375,6 +2380,8 @@ struct ScreenCalibrationSmokeTest {
               }
               if (tracking && rotation == 0 && index == 2)
                 capture("calibrated-sleep-" + std::to_string(theme) + (inverted ? "-inverted" : ""));
+              if (tracking && rotation == 0 && index == 4)
+                capture(std::string("dashboard-reader-type-wrapped-sleep") + (inverted ? "-inverted" : ""));
               if (tracking && !inverted && index == 2 &&
                   ((theme == CrossPointSettings::MINIMAL && gpio.deviceIsX3() && rotation == 3) ||
                    (theme == CrossPointSettings::DASHBOARD && rotation == 2)))
@@ -3512,7 +3519,7 @@ class StatsParentSmokeActivity final : public Activity {
   void onEnter() override {
     Activity::onEnter();
     startActivityForResult(
-        std::make_unique<BookStatsActivity>(renderer, mappedInput, "Fixture", std::string{}, BookReadingStats{}, -1.0f,
+        std::make_unique<BookStatsActivity>(renderer, mappedInput, "Fixture", std::string{}, std::vector<std::string>{}, BookReadingStats{}, -1.0f,
                                             false, 0, GlobalReadingStats{}),
         [this](const ActivityResult&) {
           // Same as EpubReaderActivity importing edits, then reopening its menu.
@@ -4139,7 +4146,9 @@ class SimulatorSmokeTest {
         suggestions.loadOnce("/page-button-end/a.epub");
         if (!suggestions.menuActive()) fail("Page-button end-menu fixture has no suggestions");
         mappedInputManager.setMenuMode(true);
-        if (suggestions.handleMenuInput(mappedInputManager, nullptr) != EndOfBookOptions::Action::None)
+        if (suggestions.handleMenuInput(mappedInputManager,
+                                        mappedInputManager.wasReleased(MappedInputManager::Button::Confirm),
+                                        nullptr) != EndOfBookOptions::Action::None)
           fail("Page-button release moved the end-of-book menu");
         mappedInputManager.setMenuMode(false);
         if (mappedInputManager.wasReleased(button) || tracker.update(mappedInputManager, start + 1100).triggered)
@@ -4796,9 +4805,9 @@ class SimulatorSmokeTest {
           suggestions.render(renderer, input);
           const auto tap = [&](const uint8_t button, std::string* path = nullptr) {
             edge(button, true);
-            suggestions.handleMenuInput(input, path);
+            suggestions.handleMenuInput(input, input.wasReleased(MappedInputManager::Button::Confirm), path);
             edge(button, false);
-            return suggestions.handleMenuInput(input, path);
+            return suggestions.handleMenuInput(input, input.wasReleased(MappedInputManager::Button::Confirm), path);
           };
           if (tap(bottom) != EndOfBookOptions::Action::Redraw) fail("Bottom side key did not move suggestions");
           std::string selected;
@@ -6970,11 +6979,11 @@ class SimulatorSmokeTest {
               renderGlobalStatsPage(renderer, &mappedInputManager, tr(STR_READING_STATS), stats, true, false);
               capture(name + "-stats");
               const BookReadingStats bookStats{};
-              renderPerBookStatsPage(renderer, &mappedInputManager, longTitle, bookStats, 75, false, 0, true, true,
+              renderPerBookStatsPage(renderer, &mappedInputManager, longTitle, {}, bookStats, 75, false, 0, true, true,
                                      true);
               capture(name + "-book-stats");
               if (!halClock.isAvailable()) {
-                renderNoRtcCombinedStatsPage(renderer, &mappedInputManager, longTitle, bookStats, 75, false, 0, stats,
+                renderNoRtcCombinedStatsPage(renderer, &mappedInputManager, longTitle, {}, bookStats, 75, false, 0, stats,
                                              &stats, true);
                 capture(name + "-combined-stats");
               }
@@ -12407,7 +12416,7 @@ class SimulatorSmokeTest {
         device.totalSessions = 12;
         device.totalReadingSeconds = 3456;
         activityManager.replaceActivity(std::make_unique<BookStatsActivity>(
-            renderer, mappedInputManager, "Fixture", std::string{}, BookReadingStats{}, -1.0f, false, 0, device));
+            renderer, mappedInputManager, "Fixture", std::string{}, std::vector<std::string>{}, BookReadingStats{}, -1.0f, false, 0, device));
         queueStep("Reading stats sync action", SmokeStep::SyncServerCaptureStats, 6);
         break;
       }

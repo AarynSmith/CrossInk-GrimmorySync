@@ -1550,7 +1550,7 @@ BookReaderSettingsData loadBookReaderSettingsFile(const std::string& cachePath,
                                : version == PRE_PUBLISHER_FONTS_READER_SETTINGS_FILE_VERSION   ? (1U << 21) - 1
                                : version == PRE_TEXT_DARKNESS_READER_SETTINGS_FILE_VERSION     ? (1U << 22) - 1
                                : version == PRE_TWO_TONE_AA_READER_SETTINGS_FILE_VERSION       ? (1U << 23) - 1
-                               : version == PRE_RULED_LINES_READER_SETTINGS_FILE_VERSION ? (1U << 24) - 1
+                               : version == PRE_RULED_LINES_READER_SETTINGS_FILE_VERSION       ? (1U << 24) - 1
                                                                                          : ALL_READER_SETTING_OVERRIDES;
     ok = readU32(file, overrideMask) && (overrideMask & ~validMask) == 0;
     if (version == PRE_IMAGE_GRAYSCALE_READER_SETTINGS_FILE_VERSION) {
@@ -3039,6 +3039,15 @@ void EpubReaderActivity::onExit() {
   APP_STATE.readerActivityLoadCount = 0;
   APP_STATE.saveToFile();
 
+  // Complete an automatically moved book only when leaving the End-of-Book
+  // screen. Paging back cancels the automatic move and must not mark it read.
+  if (pendingReadFolderMove && epub && !stats.isCompleted) {
+    const bool atEndOfBook = currentSpineIndex > 0 && currentSpineIndex >= epub->getSpineItemsCount();
+    if (!atEndOfBook || !setBookCompleted(true)) {
+      pendingReadFolderMove = false;
+    }
+  }
+
   finalizeReadingStatsOnExit();
   flushPendingSyncMark();  // before a Read-folder move below renames the entry
 
@@ -4108,7 +4117,7 @@ void EpubReaderActivity::loop() {
     longPressMenuHandled = false;
     lastPageTurnTime = millis();
     std::string openPath;
-    switch (endOfBookOptions->handleMenuInput(mappedInput, &openPath)) {
+    switch (endOfBookOptions->handleMenuInput(mappedInput, confirmReleased, &openPath)) {
       case EndOfBookOptions::Action::OpenBook:
         activityManager.goToReader(openPath);
         return;
@@ -4126,6 +4135,12 @@ void EpubReaderActivity::loop() {
         return;
       case EndOfBookOptions::Action::None:
         break;
+    }
+    // Do not execute a reader shortcut during the hold that will become
+    // Confirm on release. The global dispatcher handles global actions.
+    if (mappedInput.isPhysicalPressed(MappedInputManager::Button::Power) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Power)) {
+      return;
     }
   }
 
@@ -6816,9 +6831,9 @@ void EpubReaderActivity::suppressPowerShortcutRelease() {
   mappedInput.suppressNextPowerConfirmRelease();
 }
 
-void EpubReaderActivity::setBookCompleted(bool isCompleted) {
+bool EpubReaderActivity::setBookCompleted(bool isCompleted) {
   if (stats.isCompleted == isCompleted) {
-    return;
+    return true;
   }
 
   stats.setCompleted(isCompleted);
@@ -6838,7 +6853,7 @@ void EpubReaderActivity::setBookCompleted(bool isCompleted) {
     pendingReadFolderMove = false;
   }
   refreshCachedTimeLeftEstimate();
-  if (!stats.save(epub->getCachePath())) return;
+  if (!stats.save(epub->getCachePath())) return false;
   pendingSync.mark(epub->getPath(), SyncPending::STATS_BIT);
   BookSyncFile::onFinishedChanged(epub->getPath(), isCompleted);
   if (statsTrackingActive) {
@@ -6849,6 +6864,7 @@ void EpubReaderActivity::setBookCompleted(bool isCompleted) {
     }
     globalStats.save();
   }
+  return true;
 }
 
 void EpubReaderActivity::showCompletedFeedback(bool isCompleted) {

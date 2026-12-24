@@ -131,6 +131,7 @@ inline esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return ESP_SLEEP_
 #include "network/UsbSerialFileTransfer.h"
 #ifndef SIMULATOR
 #include "WifiCredentialStore.h"
+#include "network/GrimmorySleepSync.h"
 #include "network/SleepBookSync.h"
 #include "network/WifiUtils.h"
 #endif
@@ -1063,19 +1064,29 @@ bool handleX4ProHomeKeyShortcuts() {
     return false;
   }
 
+  const auto dispatchSingleTap = [] {
+    if (SETTINGS.homeButtonTapAction == CrossPointSettings::HOME_BUTTON_BACK_HOME) {
+      // Keep reader menus and other overlays on their existing local Home route.
+      mappedInputManager.queueDeferredHomeGesture();
+      return false;
+    }
+    executeX4ProHomeButtonAction(SETTINGS.homeButtonTapAction, QuickLockTrigger::HomeTap);
+    return true;
+  };
+
+#if FREEINK_DEVICE_EEGO_A4
+  // Quick Lock's double-tap unlock is handled separately, before this function.
+  const bool doubleTapDisabled = SETTINGS.homeButtonDoubleTapAction == CrossPointSettings::IGNORE;
+  if (doubleTapDisabled) x4ProHomeKeyTapPending = false;
+#endif
+
   const unsigned long now = millis();
   bool completedPendingTap = false;
   if (x4ProHomeKeyTapPending && now - lastX4ProHomeKeyTapAt > X4PRO_HOME_KEY_DOUBLE_TAP_MS) {
     // A single-tap action must wait briefly so the reader does not navigate
     // away before a second capacitive-key tap can be recognized.
     x4ProHomeKeyTapPending = false;
-    if (SETTINGS.homeButtonTapAction == CrossPointSettings::HOME_BUTTON_BACK_HOME) {
-      // Keep reader menus and other overlays on their existing local Home route.
-      mappedInputManager.queueDeferredHomeGesture();
-    } else {
-      executeX4ProHomeButtonAction(SETTINGS.homeButtonTapAction, QuickLockTrigger::HomeTap);
-      completedPendingTap = true;
-    }
+    completedPendingTap = dispatchSingleTap();
   }
 
   if (wasX4ProHomeKeyLongPressed()) {
@@ -1089,6 +1100,10 @@ bool handleX4ProHomeKeyShortcuts() {
   }
 
   if (!wasX4ProHomeKeyTapped()) return completedPendingTap;
+
+#if FREEINK_DEVICE_EEGO_A4
+  if (doubleTapDisabled) return dispatchSingleTap();
+#endif
 
   if (!x4ProHomeKeyTapPending) {
     lastX4ProHomeKeyTapAt = now;
@@ -1335,7 +1350,14 @@ bool connectForSleepSync() {
 }
 
 void runSleepSync(const SleepSyncBook& book, [[maybe_unused]] bool preparingBooks = false) {
-  if (book.path.empty()) return;
+  // Grimmory's "Sync on Sleep" runs on the same sleep-from-reader trigger as
+  // KOReader's, but only needs this book capture to confirm a reader exit —
+  // it syncs every RecentBooksStore book and has its own settings gate.
+  const bool wantKoreaderSync = !book.path.empty();
+  const bool wantGrimmorySync =
+      !preparingBooks && GRIMMORY_STORE.getSyncOnSleep() && GRIMMORY_STORE.hasCredentials() &&
+      !GRIMMORY_STORE.getBaseUrl().empty();
+  if (!wantKoreaderSync && !wantGrimmorySync) return;
 #if FREEINK_DEVICE_PICCO
   // Preserve the existing USB-powered sleep behavior: the retained frame is
   // used for charge-status repaints, and should not wait on a network join.
@@ -1346,7 +1368,12 @@ void runSleepSync(const SleepSyncBook& book, [[maybe_unused]] bool preparingBook
   // Reuse a successful plugin connection, but do not repeat a failed join or
   // map EPUB progress when we already know there's no eligible connection.
   if (!wasConnected && (book.pluginJoinAttempted || !canJoinForSleepSync())) return;
-  SleepBookSync::run(book.path, book.progressSafe, wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
+  if (wantKoreaderSync) {
+    SleepBookSync::run(book.path, book.progressSafe, wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
+  }
+  if (wantGrimmorySync) {
+    GrimmorySleepSync::run(wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
+  }
   if (!wasConnected && WiFi.getMode() == WIFI_STA) {
     // Do not hold a connection we brought up through SD shutdown, including
     // when storage shutdown fails and the application has to remain awake.
@@ -1381,8 +1408,13 @@ static void sleepWithChargingPreparation(SleepRequest request) {
   if (prepare && cableBoot) gpio.startButtonCapture();
   if (!prepare) gpio.stopButtonCapture();
   SleepSyncBook syncBook;
-  if (!cableBoot && APP_STATE.lastSleepFromReader && KOREADER_STORE.getSyncOnSleep() &&
-      KOREADER_STORE.hasCredentials()) {
+  // Reader sleep-sync: KOReader's Sync on Sleep needs the just-closed book's
+  // capture; Grimmory's Sync on Sleep only needs the reader-exit trigger and
+  // its own credentials/enable flag (GrimmorySleepSync syncs all recent
+  // books, so it reuses the same capture as the trigger).
+  if (!cableBoot && APP_STATE.lastSleepFromReader &&
+      ((KOREADER_STORE.getSyncOnSleep() && KOREADER_STORE.hasCredentials()) ||
+       (GRIMMORY_STORE.getSyncOnSleep() && GRIMMORY_STORE.hasCredentials()))) {
     sleepSync = &syncBook;
     beforePreparation = [](const SleepSyncBook& book) { runSleepSync(book, true); };
   }
@@ -2557,6 +2589,12 @@ void loop() {
     }
   } else if (millis() >= allowSleepAt) {
     const auto powerAction = getPowerButtonAction();
+    const auto* inputActivity = activityManager.inputActivity();
+    // Menus that request Power-as-Confirm own reader-only Power actions.
+    // Keep actions that are available outside the reader (e.g. sleep) global.
+    const bool menuOwnsReaderPower = inputActivity && inputActivity->isBookReaderActivity() &&
+                                     inputActivity->allowPowerAsConfirmInReaderMode() &&
+                                     !isGlobalPowerButtonAction(powerAction);
     if (powerAction == CrossPointSettings::SHORT_PWRBTN::QUICK_LOCK) {
       const bool longPower = gpio.getPowerButtonHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
       if (handleGlobalPowerButtonAction(powerAction,
@@ -2564,7 +2602,7 @@ void loop() {
         lastActivityTime = millis();
         return;
       }
-    } else if (dispatchShortcutAction(powerAction)) {
+    } else if (!menuOwnsReaderPower && dispatchShortcutAction(powerAction)) {
       lastActivityTime = millis();
       return;
     }
@@ -2667,7 +2705,13 @@ void loop() {
     if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS) {
       // If we've been inactive for a while, increase the delay to save power
       powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity
+#if FREEINK_DEVICE_EEGO_A4
+      // The A4's GSLX680 is polled, not an input-wake source. A short
+      // capacitive Home tap can start and end inside the normal 50 ms wait.
+      waitForInput(16);
+#else
       waitForInput(50);
+#endif
     } else {
       // Short delay to prevent tight loop while still being responsive
       waitForInput(inputPollDelayMs);

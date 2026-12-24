@@ -468,6 +468,14 @@ void forEachBaseSetting(SettingVisitor visitor, void* context) {
         GRIMMORY_STORE.saveToFile();
       },
       "grimmorySyncShelves", StrId::STR_GRIMMORY_SYNC));
+  add(SettingInfo::DynamicEnum(
+      StrId::STR_GRIMMORY_SYNC_ON_SLEEP, {StrId::STR_OFF, StrId::STR_ON},
+      [] { return static_cast<uint8_t>(GRIMMORY_STORE.getSyncOnSleep()); },
+      [](uint8_t v) {
+        GRIMMORY_STORE.setSyncOnSleep(v != 0);
+        GRIMMORY_STORE.saveToFile();
+      },
+      "grimmorySyncOnSleep", StrId::STR_GRIMMORY_SYNC));
 
   // Legacy fields stay in JSON for one-time status bar migration; the web
   // editor uses /api/status-bars instead of exposing these controls.
