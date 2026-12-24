@@ -3519,8 +3519,8 @@ class StatsParentSmokeActivity final : public Activity {
   void onEnter() override {
     Activity::onEnter();
     startActivityForResult(
-        std::make_unique<BookStatsActivity>(renderer, mappedInput, "Fixture", std::string{}, std::vector<std::string>{}, BookReadingStats{}, -1.0f,
-                                            false, 0, GlobalReadingStats{}),
+        std::make_unique<BookStatsActivity>(renderer, mappedInput, "Fixture", std::string{}, std::vector<std::string>{},
+                                            BookReadingStats{}, -1.0f, false, 0, GlobalReadingStats{}),
         [this](const ActivityResult&) {
           // Same as EpubReaderActivity importing edits, then reopening its menu.
           statsParentHandlerRan = activityManager.hasDeferredReplace();
@@ -6983,8 +6983,8 @@ class SimulatorSmokeTest {
                                      true);
               capture(name + "-book-stats");
               if (!halClock.isAvailable()) {
-                renderNoRtcCombinedStatsPage(renderer, &mappedInputManager, longTitle, {}, bookStats, 75, false, 0, stats,
-                                             &stats, true);
+                renderNoRtcCombinedStatsPage(renderer, &mappedInputManager, longTitle, {}, bookStats, 75, false, 0,
+                                             stats, &stats, true);
                 capture(name + "-combined-stats");
               }
               renderEditBookDatesPage(renderer, &mappedInputManager, longTitle, bookStats, 0, true);
@@ -12416,7 +12416,8 @@ class SimulatorSmokeTest {
         device.totalSessions = 12;
         device.totalReadingSeconds = 3456;
         activityManager.replaceActivity(std::make_unique<BookStatsActivity>(
-            renderer, mappedInputManager, "Fixture", std::string{}, std::vector<std::string>{}, BookReadingStats{}, -1.0f, false, 0, device));
+            renderer, mappedInputManager, "Fixture", std::string{}, std::vector<std::string>{}, BookReadingStats{},
+            -1.0f, false, 0, device));
         queueStep("Reading stats sync action", SmokeStep::SyncServerCaptureStats, 6);
         break;
       }

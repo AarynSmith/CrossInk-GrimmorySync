@@ -6,11 +6,10 @@
 // foreground "Sync Now" flow does. See the threshold notes on
 // applyImportedGrimmorySession below.
 
+#include <GrimmorySyncEngine.h>
 #include <activities/reader/BookReadingStats.h>
 #include <activities/reader/GlobalReadingStats.h>
 #include <activities/reader/ReadingStatsUtils.h>
-
-#include <GrimmorySyncEngine.h>
 
 // Folds one imported Grimmory reading session into local per-book and
 // all-time reading stats, mirroring the thresholds EpubReaderActivity::

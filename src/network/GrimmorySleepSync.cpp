@@ -9,9 +9,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "GrimmoryStatsImport.h"
 #include "CrossPointSettings.h"
 #include "GrimmoryCredentialStore.h"
+#include "GrimmoryStatsImport.h"
 #include "GrimmorySyncEngine.h"
 #include "RecentBooksStore.h"
 #include "activities/reader/BookReadingStats.h"
@@ -80,8 +80,9 @@ void GrimmorySleepSync::run(bool (*ensureConnected)()) {
     LOG_ERR(TAG, "Sleep sync failed: %s", GrimmoryApiClient::errorString(summary.loginError));
     return;
   }
-  LOG_INF(TAG, "Sleep sync done: %d book(s) matched, %d session(s) synced, %d failed, %d progress push failed, "
-               "%d session(s) imported",
+  LOG_INF(TAG,
+          "Sleep sync done: %d book(s) matched, %d session(s) synced, %d failed, %d progress push failed, "
+          "%d session(s) imported",
           summary.booksMatched, summary.sessionsSynced, summary.sessionsFailed, summary.progressPushFailed,
           summary.remoteSessionsImported);
 }

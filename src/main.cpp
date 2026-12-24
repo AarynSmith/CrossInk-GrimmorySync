@@ -1354,9 +1354,8 @@ void runSleepSync(const SleepSyncBook& book, [[maybe_unused]] bool preparingBook
   // KOReader's, but only needs this book capture to confirm a reader exit —
   // it syncs every RecentBooksStore book and has its own settings gate.
   const bool wantKoreaderSync = !book.path.empty();
-  const bool wantGrimmorySync =
-      !preparingBooks && GRIMMORY_STORE.getSyncOnSleep() && GRIMMORY_STORE.hasCredentials() &&
-      !GRIMMORY_STORE.getBaseUrl().empty();
+  const bool wantGrimmorySync = !preparingBooks && GRIMMORY_STORE.getSyncOnSleep() && GRIMMORY_STORE.hasCredentials() &&
+                                !GRIMMORY_STORE.getBaseUrl().empty();
   if (!wantKoreaderSync && !wantGrimmorySync) return;
 #if FREEINK_DEVICE_PICCO
   // Preserve the existing USB-powered sleep behavior: the retained frame is
@@ -1369,7 +1368,8 @@ void runSleepSync(const SleepSyncBook& book, [[maybe_unused]] bool preparingBook
   // map EPUB progress when we already know there's no eligible connection.
   if (!wasConnected && (book.pluginJoinAttempted || !canJoinForSleepSync())) return;
   if (wantKoreaderSync) {
-    SleepBookSync::run(book.path, book.progressSafe, wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
+    SleepBookSync::run(book.path, book.progressSafe,
+                       wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
   }
   if (wantGrimmorySync) {
     GrimmorySleepSync::run(wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
